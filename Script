@@ -33,6 +33,7 @@ for _, obj in workspace:GetDescendants() do
 	checkObject(obj)
 end
 workspace.DescendantAdded:Connect(checkObject)
+
 ---------------------------------------------------------------------
 -- IGNORE DOORS / GATES (pathfinding treats them as walk-through)
 ---------------------------------------------------------------------
@@ -46,7 +47,6 @@ local function nameMatches(name: string): boolean
 	return false
 end
 
--- true if the part, or any model/part it sits inside, has "door" or "gate" in its name
 local function isDoorOrGate(part: BasePart): boolean
 	local current: Instance? = part
 	while current and current ~= workspace do
@@ -108,7 +108,7 @@ end
 
 -- Draws a line made of thin neon parts (non-collidable, so they never block anything)
 local function drawPath(waypoints: {PathWaypoint})
-	local lift = Vector3.new(0, 0.6, 0) -- keeps the line above the floor
+	local lift = Vector3.new(0, 0.6, 0)
 	for i = 1, #waypoints - 1 do
 		local a = waypoints[i].Position + lift
 		local b = waypoints[i + 1].Position + lift
@@ -159,4 +159,108 @@ local function createPaths()
 			for i = 1, #waypoints - 1 do
 				length += (waypoints[i + 1].Position - waypoints[i].Position).Magnitude
 			end
-			if length < bestLength th
+			if length < bestLength then
+				best, bestLength = waypoints, length
+			end
+		end
+	end
+	return best
+end
+
+-- Walks like a normal player (Humanoid:MoveTo + jumping when needed)
+local function walkAlong(waypoints: {PathWaypoint}, id: number): boolean
+	local _, humanoid = getCharacter()
+	if not humanoid then return false end
+
+	for i = 2, #waypoints do
+		if id ~= walkId or humanoid.Health <= 0 then return false end
+
+		local wp = waypoints[i]
+		if wp.Action == Enum.PathWaypointAction.Jump then
+			humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+		humanoid:MoveTo(wp.Position)
+
+		if not humanoid.MoveToFinished:Wait() then
+			return false
+		end
+	end
+	return id == walkId
+end
+
+---------------------------------------------------------------------
+-- UI
+---------------------------------------------------------------------
+local gui = Instance.new("ScreenGui")
+gui.Name = "ExitPathGui"
+gui.ResetOnSpawn = false
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local function makeButton(text: string, yOffset: number): TextButton
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.fromOffset(150, 42)
+	btn.Position = UDim2.new(0, 15, 0.5, yOffset)
+	btn.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 16
+	btn.Text = text
+	btn.Parent = gui
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = btn
+
+	return btn
+end
+
+local moveBtn = makeButton("Move to Exit", -25)
+local pathBtn = makeButton("Create Path", 25)
+
+local function stopWalking()
+	walkId += 1
+	moveBtn.Text = "Move to Exit"
+	local root, humanoid = getCharacter()
+	if root and humanoid then
+		humanoid:MoveTo(root.Position)
+	end
+end
+
+pathBtn.MouseButton1Click:Connect(function()
+	stopWalking()
+	if not createPaths() then
+		warn("No reachable exit found")
+	end
+end)
+
+moveBtn.MouseButton1Click:Connect(function()
+	if moveBtn.Text == "Stop" then
+		stopWalking()
+		return
+	end
+
+	walkId += 1
+	local id = walkId
+	moveBtn.Text = "Stop"
+
+	task.spawn(function()
+		for _ = 1, 5 do
+			if id ~= walkId then return end
+
+			local waypoints = createPaths()
+			if not waypoints then
+				warn("No reachable exit found")
+				break
+			end
+
+			if walkAlong(waypoints, id) then
+				clearPath()
+				break
+			end
+		end
+
+		if id == walkId then
+			moveBtn.Text = "Move to Exit"
+		end
+	end)
+end)
