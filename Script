@@ -1,7 +1,11 @@
 local Players = game:GetService("Players")
 local PathfindingService = game:GetService("PathfindingService")
+local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
+
+local PATH_COLOR = Color3.fromRGB(0, 200, 255)
+local FALLBACK_COLOR = Color3.fromRGB(255, 150, 40)
 
 ---------------------------------------------------------------------
 -- HIGHLIGHTS (exit = green, button = yellow)
@@ -85,6 +89,7 @@ pathFolder.Name = "ExitPath"
 pathFolder.Parent = workspace
 
 local walkId = 0
+local lastStatus = "Unknown"
 
 local function getCharacter()
 	local char = player.Character
@@ -106,7 +111,7 @@ local function clearPath()
 	pathFolder:ClearAllChildren()
 end
 
-local function drawPath(waypoints)
+local function drawPath(waypoints, color)
 	local lift = Vector3.new(0, 0.6, 0)
 	for i = 1, #waypoints - 1 do
 		local a = waypoints[i].Position + lift
@@ -120,7 +125,7 @@ local function drawPath(waypoints)
 			seg.CanTouch = false
 			seg.CastShadow = false
 			seg.Material = Enum.Material.Neon
-			seg.Color = Color3.fromRGB(0, 200, 255)
+			seg.Color = color
 			seg.Size = Vector3.new(0.3, 0.3, dist)
 			seg.CFrame = CFrame.new(a, b) * CFrame.new(0, 0, -dist / 2)
 			seg.Parent = pathFolder
@@ -128,7 +133,15 @@ local function drawPath(waypoints)
 	end
 end
 
--- Finds floor points around (and under) the exit, closest to the player first
+local function pathLength(waypoints)
+	local length = 0
+	for i = 1, #waypoints - 1 do
+		length = length + (waypoints[i + 1].Position - waypoints[i].Position).Magnitude
+	end
+	return length
+end
+
+-- Floor points around (and under) the exit, closest to the player first
 local function getGoalCandidates(exit, startPos)
 	local cf, size = exit:GetBoundingBox()
 
@@ -140,7 +153,7 @@ local function getGoalCandidates(exit, startPos)
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = ignore
-	params.RespectCanCollide = true -- ignores parts with CanCollide off
+	params.RespectCanCollide = true
 
 	local r = math.sqrt(size.X * size.X + size.Z * size.Z) / 2 + 3
 	local offsets = {
@@ -161,14 +174,11 @@ local function getGoalCandidates(exit, startPos)
 		end
 	end
 
-	if #points == 0 then
-		table.insert(points, cf.Position)
-	end
-
 	table.sort(points, function(a, b)
 		return (a - startPos).Magnitude < (b - startPos).Magnitude
 	end)
 
+	table.insert(points, cf.Position) -- last resort: the exit's own center
 	return points
 end
 
@@ -181,16 +191,20 @@ local function computePath(startPos, goalPos, radius)
 	local ok = pcall(function()
 		path:ComputeAsync(startPos, goalPos)
 	end)
-	if ok and path.Status == Enum.PathStatus.Success then
-		return path:GetWaypoints()
+	if ok then
+		if path.Status == Enum.PathStatus.Success then
+			return path:GetWaypoints()
+		end
+		lastStatus = path.Status.Name
+	else
+		lastStatus = "ComputeError"
 	end
 	return nil
 end
 
--- Tries each goal point near the exit; retries with a thinner agent if all fail
 local function findPathToExit(startPos, exit)
 	local candidates = getGoalCandidates(exit, startPos)
-	for _, radius in ipairs({ 2, 1 }) do
+	for _, radius in ipairs({ 2, 1, 0.5 }) do
 		for _, goal in ipairs(candidates) do
 			local waypoints = computePath(startPos, goal, radius)
 			if waypoints then
@@ -198,31 +212,64 @@ local function findPathToExit(startPos, exit)
 			end
 		end
 	end
-	return nil
+	return nil, candidates[1]
 end
 
+-- Straight line split into short steps (used only when no route exists)
+local function straightWaypoints(startPos, goal)
+	local list = {}
+	local dir = goal - startPos
+	local steps = math.max(1, math.ceil(dir.Magnitude / 8))
+	for i = 0, steps do
+		table.insert(list, {
+			Position = startPos + dir * (i / steps),
+			Action = Enum.PathWaypointAction.Walk,
+		})
+	end
+	return list
+end
+
+-- returns waypoints, mode ("path" / "fallback" / "noexit" / nil)
 local function createPaths()
 	clearPath()
 	local root = getCharacter()
-	if not root then return nil end
+	if not root then return nil, nil end
 
-	local best = nil
-	local bestLength = math.huge
-	for _, exit in ipairs(getExits()) do
-		local waypoints = findPathToExit(root.Position, exit)
+	local exits = getExits()
+	if #exits == 0 then return nil, "noexit" end
+
+	local bestReal, bestRealLen = nil, math.huge
+	local bestFall, bestFallLen = nil, math.huge
+
+	for _, exit in ipairs(exits) do
+		local waypoints, nearestGoal = findPathToExit(root.Position, exit)
 		if waypoints then
-			drawPath(waypoints)
-			local length = 0
-			for i = 1, #waypoints - 1 do
-				length = length + (waypoints[i + 1].Position - waypoints[i].Position).Magnitude
+			drawPath(waypoints, PATH_COLOR)
+			local len = pathLength(waypoints)
+			if len < bestRealLen then
+				bestReal = waypoints
+				bestRealLen = len
 			end
-			if length < bestLength then
-				best = waypoints
-				bestLength = length
+		elseif nearestGoal then
+			local feet = root.Position - Vector3.new(0, 2.5, 0)
+			local fallback = straightWaypoints(feet, nearestGoal)
+			drawPath(fallback, FALLBACK_COLOR)
+			local len = pathLength(fallback)
+			if len < bestFallLen then
+				bestFall = fallback
+				bestFallLen = len
 			end
 		end
 	end
-	return best
+
+	if bestReal then
+		return bestReal, "path"
+	end
+	if bestFall then
+		warn("No walkable route found (" .. lastStatus .. "), using straight line")
+		return bestFall, "fallback"
+	end
+	return nil, nil
 end
 
 local function walkAlong(waypoints, id)
@@ -246,78 +293,200 @@ local function walkAlong(waypoints, id)
 end
 
 ---------------------------------------------------------------------
--- UI
+-- UI (small, minimal, draggable by the top bar)
 ---------------------------------------------------------------------
 local gui = Instance.new("ScreenGui")
 gui.Name = "ExitPathGui"
 gui.ResetOnSpawn = false
 gui.Parent = player:WaitForChild("PlayerGui")
 
-local function makeButton(text, yOffset)
+local panel = Instance.new("Frame")
+panel.Name = "Panel"
+panel.Size = UDim2.fromOffset(110, 0)
+panel.AutomaticSize = Enum.AutomaticSize.Y
+panel.Position = UDim2.new(0, 12, 0.5, -50)
+panel.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+panel.BackgroundTransparency = 0.15
+panel.BorderSizePixel = 0
+panel.Parent = gui
+
+local panelCorner = Instance.new("UICorner")
+panelCorner.CornerRadius = UDim.new(0, 8)
+panelCorner.Parent = panel
+
+local panelStroke = Instance.new("UIStroke")
+panelStroke.Color = Color3.fromRGB(70, 70, 70)
+panelStroke.Transparency = 0.4
+panelStroke.Thickness = 1
+panelStroke.Parent = panel
+
+local panelPadding = Instance.new("UIPadding")
+panelPadding.PaddingTop = UDim.new(0, 4)
+panelPadding.PaddingBottom = UDim.new(0, 6)
+panelPadding.PaddingLeft = UDim.new(0, 6)
+panelPadding.PaddingRight = UDim.new(0, 6)
+panelPadding.Parent = panel
+
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 4)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+layout.Parent = panel
+
+-- drag handle
+local header = Instance.new("TextLabel")
+header.Name = "Header"
+header.LayoutOrder = 1
+header.Size = UDim2.new(1, 0, 0, 16)
+header.BackgroundTransparency = 1
+header.Active = true
+header.Font = Enum.Font.GothamMedium
+header.TextSize = 10
+header.TextColor3 = Color3.fromRGB(130, 130, 130)
+header.Text = "• • •"
+header.Parent = panel
+
+local function makeButton(text, order)
 	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.fromOffset(150, 42)
-	btn.Position = UDim2.new(0, 15, 0.5, yOffset)
-	btn.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
-	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-	btn.Font = Enum.Font.GothamBold
-	btn.TextSize = 16
+	btn.LayoutOrder = order
+	btn.Size = UDim2.new(1, 0, 0, 26)
+	btn.BackgroundColor3 = Color3.fromRGB(38, 38, 38)
+	btn.BorderSizePixel = 0
+	btn.TextColor3 = Color3.fromRGB(235, 235, 235)
+	btn.Font = Enum.Font.GothamMedium
+	btn.TextSize = 12
 	btn.Text = text
-	btn.Parent = gui
+	btn.Parent = panel
 
 	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, 8)
+	corner.CornerRadius = UDim.new(0, 6)
 	corner.Parent = btn
 
 	return btn
 end
 
-local moveBtn = makeButton("Move to Exit", -25)
-local pathBtn = makeButton("Create Path", 25)
+local moveBtn = makeButton("Move to Exit", 2)
+local pathBtn = makeButton("Create Path", 3)
 
+local statusLabel = Instance.new("TextLabel")
+statusLabel.LayoutOrder = 4
+statusLabel.Size = UDim2.new(1, 0, 0, 12)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 10
+statusLabel.TextColor3 = Color3.fromRGB(140, 140, 140)
+statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+statusLabel.Text = ""
+statusLabel.Visible = false
+statusLabel.Parent = panel
+
+local function setStatus(text)
+	statusLabel.Text = text
+	statusLabel.Visible = text ~= ""
+end
+
+local function setMoveIdle()
+	moveBtn.Text = "Move to Exit"
+	moveBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 38)
+end
+
+local function setMoveActive()
+	moveBtn.Text = "Stop"
+	moveBtn.BackgroundColor3 = Color3.fromRGB(110, 40, 40)
+end
+
+-- dragging (mouse + touch)
+local dragging = false
+local dragStart = nil
+local startPos = nil
+
+header.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = panel.Position
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				dragging = false
+			end
+		end)
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+		or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStart
+		panel.Position = UDim2.new(
+			startPos.X.Scale, startPos.X.Offset + delta.X,
+			startPos.Y.Scale, startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+
+---------------------------------------------------------------------
+-- BUTTON LOGIC
+---------------------------------------------------------------------
 local function stopWalking()
 	walkId = walkId + 1
-	moveBtn.Text = "Move to Exit"
+	setMoveIdle()
 	local root, humanoid = getCharacter()
 	if root and humanoid then
 		humanoid:MoveTo(root.Position)
 	end
 end
 
+local function statusFor(mode)
+	if mode == "path" then return "Path ready" end
+	if mode == "fallback" then return "No route: straight line" end
+	if mode == "noexit" then return "No exit model found" end
+	return "No character"
+end
+
 pathBtn.MouseButton1Click:Connect(function()
 	stopWalking()
-	if not createPaths() then
-		warn("No reachable exit found")
-	end
+	local _, mode = createPaths()
+	setStatus(statusFor(mode))
 end)
 
 moveBtn.MouseButton1Click:Connect(function()
 	if moveBtn.Text == "Stop" then
 		stopWalking()
+		setStatus("Stopped")
 		return
 	end
 
 	walkId = walkId + 1
 	local id = walkId
-	moveBtn.Text = "Stop"
+	setMoveActive()
 
 	task.spawn(function()
+		local arrived = false
+
 		for _ = 1, 5 do
 			if id ~= walkId then return end
 
-			local waypoints = createPaths()
+			local waypoints, mode = createPaths()
 			if not waypoints then
-				warn("No reachable exit found")
+				setStatus(statusFor(mode))
 				break
 			end
 
+			setStatus(mode == "fallback" and "Walking (straight)" or "Walking...")
+
 			if walkAlong(waypoints, id) then
+				arrived = true
 				clearPath()
 				break
 			end
 		end
 
 		if id == walkId then
-			moveBtn.Text = "Move to Exit"
+			setMoveIdle()
+			if arrived then
+				setStatus("Arrived")
+			end
 		end
 	end)
 end)
