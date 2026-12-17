@@ -1,28 +1,162 @@
-local function createHighlight(model: Model, fill: Color3)
-	if model:FindFirstChildOfClass("Highlight") then return end -- avoid duplicates
+local Players = game:GetService("Players")
+local PathfindingService = game:GetService("PathfindingService")
+
+local player = Players.LocalPlayer
+
+---------------------------------------------------------------------
+-- HIGHLIGHTS (exit = green, button = yellow)
+---------------------------------------------------------------------
+local function createHighlight(obj: Instance, fill: Color3)
+	if obj:FindFirstChildOfClass("Highlight") then return end
+	if obj.Parent and obj.Parent:FindFirstChildOfClass("Highlight") then return end
 
 	local highlight = Instance.new("Highlight")
 	highlight.FillColor = fill
 	highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
 	highlight.FillTransparency = 0.5
 	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-	highlight.Parent = model
+	highlight.Parent = obj
 end
 
 local function checkObject(obj: Instance)
-	if not obj:IsA("Model") then return end
-
+	if not (obj:IsA("Model") or obj:IsA("BasePart")) then return end
 	local name = obj.Name:lower()
 
-	if name == "exit" then
-		createHighlight(obj, Color3.fromRGB(0, 255, 0)) -- green
+	if obj:IsA("Model") and name == "exit" then
+		createHighlight(obj, Color3.fromRGB(0, 255, 0))
 	elseif name:find("button", 1, true) then
-		createHighlight(obj, Color3.fromRGB(255, 255, 0)) -- yellow
+		createHighlight(obj, Color3.fromRGB(255, 255, 0))
 	end
 end
 
 for _, obj in workspace:GetDescendants() do
 	checkObject(obj)
 end
-
 workspace.DescendantAdded:Connect(checkObject)
+---------------------------------------------------------------------
+-- IGNORE DOORS / GATES (pathfinding treats them as walk-through)
+---------------------------------------------------------------------
+local IGNORE_WORDS = { "door", "gate" }
+
+local function nameMatches(name: string): boolean
+	name = name:lower()
+	for _, word in IGNORE_WORDS do
+		if name:find(word, 1, true) then return true end
+	end
+	return false
+end
+
+-- true if the part, or any model/part it sits inside, has "door" or "gate" in its name
+local function isDoorOrGate(part: BasePart): boolean
+	local current: Instance? = part
+	while current and current ~= workspace do
+		if current:IsA("Model") and current:FindFirstChildOfClass("Humanoid") then
+			return false -- never touch player/NPC characters
+		end
+		if (current:IsA("Model") or current:IsA("BasePart")) and nameMatches(current.Name) then
+			return true
+		end
+		current = current.Parent
+	end
+	return false
+end
+
+local function markPassThrough(obj: Instance)
+	if not obj:IsA("BasePart") then return end
+	if obj:FindFirstChildOfClass("PathfindingModifier") then return end
+
+	if isDoorOrGate(obj) then
+		local modifier = Instance.new("PathfindingModifier")
+		modifier.PassThrough = true
+		modifier.Parent = obj
+	end
+end
+
+for _, obj in workspace:GetDescendants() do
+	markPassThrough(obj)
+end
+workspace.DescendantAdded:Connect(markPassThrough)
+
+---------------------------------------------------------------------
+-- PATH SYSTEM
+---------------------------------------------------------------------
+local pathFolder = Instance.new("Folder")
+pathFolder.Name = "ExitPath"
+pathFolder.Parent = workspace
+
+local walkId = 0 -- changes every time walking starts/stops
+
+local function getCharacter()
+	local char = player.Character
+	if not char then return nil, nil end
+	return char:FindFirstChild("HumanoidRootPart"), char:FindFirstChildOfClass("Humanoid")
+end
+
+local function getExits(): {Model}
+	local exits = {}
+	for _, obj in workspace:GetDescendants() do
+		if obj:IsA("Model") and obj.Name:lower() == "exit" then
+			table.insert(exits, obj)
+		end
+	end
+	return exits
+end
+
+local function clearPath()
+	pathFolder:ClearAllChildren()
+end
+
+-- Draws a line made of thin neon parts (non-collidable, so they never block anything)
+local function drawPath(waypoints: {PathWaypoint})
+	local lift = Vector3.new(0, 0.6, 0) -- keeps the line above the floor
+	for i = 1, #waypoints - 1 do
+		local a = waypoints[i].Position + lift
+		local b = waypoints[i + 1].Position + lift
+		local dist = (b - a).Magnitude
+		if dist > 0.05 then
+			local seg = Instance.new("Part")
+			seg.Anchored = true
+			seg.CanCollide = false
+			seg.CanQuery = false
+			seg.CanTouch = false
+			seg.CastShadow = false
+			seg.Material = Enum.Material.Neon
+			seg.Color = Color3.fromRGB(0, 200, 255)
+			seg.Size = Vector3.new(0.3, 0.3, dist)
+			seg.CFrame = CFrame.lookAt(a, b) * CFrame.new(0, 0, -dist / 2)
+			seg.Parent = pathFolder
+		end
+	end
+end
+
+local function computePath(startPos: Vector3, exit: Model)
+	local path = PathfindingService:CreatePath({
+		AgentRadius = 2,
+		AgentHeight = 5,
+		AgentCanJump = true,
+	})
+	local ok = pcall(function()
+		path:ComputeAsync(startPos, exit:GetPivot().Position)
+	end)
+	if ok and path.Status == Enum.PathStatus.Success then
+		return path:GetWaypoints()
+	end
+	return nil
+end
+
+-- Draws a path to EVERY exit, returns the waypoints of the shortest one
+local function createPaths()
+	clearPath()
+	local root = getCharacter()
+	if not root then return nil end
+
+	local best, bestLength = nil, math.huge
+	for _, exit in getExits() do
+		local waypoints = computePath(root.Position, exit)
+		if waypoints then
+			drawPath(waypoints)
+			local length = 0
+			for i = 1, #waypoints - 1 do
+				length += (waypoints[i + 1].Position - waypoints[i].Position).Magnitude
+			end
+			if length < bestLength th
