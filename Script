@@ -128,17 +128,75 @@ local function drawPath(waypoints)
 	end
 end
 
-local function computePath(startPos, exit)
+-- Finds floor points around (and under) the exit, closest to the player first
+local function getGoalCandidates(exit, startPos)
+	local cf, size = exit:GetBoundingBox()
+
+	local ignore = { exit, pathFolder }
+	if player.Character then
+		table.insert(ignore, player.Character)
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = ignore
+	params.RespectCanCollide = true -- ignores parts with CanCollide off
+
+	local r = math.sqrt(size.X * size.X + size.Z * size.Z) / 2 + 3
+	local offsets = {
+		Vector3.new(0, 0, 0),
+		Vector3.new(r, 0, 0), Vector3.new(-r, 0, 0),
+		Vector3.new(0, 0, r), Vector3.new(0, 0, -r),
+		Vector3.new(r, 0, r), Vector3.new(-r, 0, r),
+		Vector3.new(r, 0, -r), Vector3.new(-r, 0, -r),
+	}
+
+	local bottomY = cf.Position.Y - size.Y / 2
+	local points = {}
+	for _, offset in ipairs(offsets) do
+		local origin = Vector3.new(cf.Position.X + offset.X, bottomY + 4, cf.Position.Z + offset.Z)
+		local result = workspace:Raycast(origin, Vector3.new(0, -40, 0), params)
+		if result then
+			table.insert(points, result.Position)
+		end
+	end
+
+	if #points == 0 then
+		table.insert(points, cf.Position)
+	end
+
+	table.sort(points, function(a, b)
+		return (a - startPos).Magnitude < (b - startPos).Magnitude
+	end)
+
+	return points
+end
+
+local function computePath(startPos, goalPos, radius)
 	local path = PathfindingService:CreatePath({
-		AgentRadius = 2,
+		AgentRadius = radius,
 		AgentHeight = 5,
 		AgentCanJump = true,
 	})
 	local ok = pcall(function()
-		path:ComputeAsync(startPos, exit:GetPivot().Position)
+		path:ComputeAsync(startPos, goalPos)
 	end)
 	if ok and path.Status == Enum.PathStatus.Success then
 		return path:GetWaypoints()
+	end
+	return nil
+end
+
+-- Tries each goal point near the exit; retries with a thinner agent if all fail
+local function findPathToExit(startPos, exit)
+	local candidates = getGoalCandidates(exit, startPos)
+	for _, radius in ipairs({ 2, 1 }) do
+		for _, goal in ipairs(candidates) do
+			local waypoints = computePath(startPos, goal, radius)
+			if waypoints then
+				return waypoints
+			end
+		end
 	end
 	return nil
 end
@@ -151,7 +209,7 @@ local function createPaths()
 	local best = nil
 	local bestLength = math.huge
 	for _, exit in ipairs(getExits()) do
-		local waypoints = computePath(root.Position, exit)
+		local waypoints = findPathToExit(root.Position, exit)
 		if waypoints then
 			drawPath(waypoints)
 			local length = 0
