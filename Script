@@ -6,7 +6,7 @@ local player = Players.LocalPlayer
 ---------------------------------------------------------------------
 -- HIGHLIGHTS (exit = green, button = yellow)
 ---------------------------------------------------------------------
-local function createHighlight(obj: Instance, fill: Color3)
+local function createHighlight(obj, fill)
 	if obj:FindFirstChildOfClass("Highlight") then return end
 	if obj.Parent and obj.Parent:FindFirstChildOfClass("Highlight") then return end
 
@@ -18,7 +18,7 @@ local function createHighlight(obj: Instance, fill: Color3)
 	highlight.Parent = obj
 end
 
-local function checkObject(obj: Instance)
+local function checkObject(obj)
 	if not (obj:IsA("Model") or obj:IsA("BasePart")) then return end
 	local name = obj.Name:lower()
 
@@ -29,29 +29,29 @@ local function checkObject(obj: Instance)
 	end
 end
 
-for _, obj in workspace:GetDescendants() do
+for _, obj in ipairs(workspace:GetDescendants()) do
 	checkObject(obj)
 end
 workspace.DescendantAdded:Connect(checkObject)
 
 ---------------------------------------------------------------------
--- IGNORE DOORS / GATES (pathfinding treats them as walk-through)
+-- IGNORE DOORS / GATES
 ---------------------------------------------------------------------
 local IGNORE_WORDS = { "door", "gate" }
 
-local function nameMatches(name: string): boolean
+local function nameMatches(name)
 	name = name:lower()
-	for _, word in IGNORE_WORDS do
+	for _, word in ipairs(IGNORE_WORDS) do
 		if name:find(word, 1, true) then return true end
 	end
 	return false
 end
 
-local function isDoorOrGate(part: BasePart): boolean
-	local current: Instance? = part
+local function isDoorOrGate(part)
+	local current = part
 	while current and current ~= workspace do
 		if current:IsA("Model") and current:FindFirstChildOfClass("Humanoid") then
-			return false -- never touch player/NPC characters
+			return false
 		end
 		if (current:IsA("Model") or current:IsA("BasePart")) and nameMatches(current.Name) then
 			return true
@@ -61,7 +61,7 @@ local function isDoorOrGate(part: BasePart): boolean
 	return false
 end
 
-local function markPassThrough(obj: Instance)
+local function markPassThrough(obj)
 	if not obj:IsA("BasePart") then return end
 	if obj:FindFirstChildOfClass("PathfindingModifier") then return end
 
@@ -72,7 +72,7 @@ local function markPassThrough(obj: Instance)
 	end
 end
 
-for _, obj in workspace:GetDescendants() do
+for _, obj in ipairs(workspace:GetDescendants()) do
 	markPassThrough(obj)
 end
 workspace.DescendantAdded:Connect(markPassThrough)
@@ -84,7 +84,7 @@ local pathFolder = Instance.new("Folder")
 pathFolder.Name = "ExitPath"
 pathFolder.Parent = workspace
 
-local walkId = 0 -- changes every time walking starts/stops
+local walkId = 0
 
 local function getCharacter()
 	local char = player.Character
@@ -92,9 +92,9 @@ local function getCharacter()
 	return char:FindFirstChild("HumanoidRootPart"), char:FindFirstChildOfClass("Humanoid")
 end
 
-local function getExits(): {Model}
+local function getExits()
 	local exits = {}
-	for _, obj in workspace:GetDescendants() do
+	for _, obj in ipairs(workspace:GetDescendants()) do
 		if obj:IsA("Model") and obj.Name:lower() == "exit" then
 			table.insert(exits, obj)
 		end
@@ -106,8 +106,7 @@ local function clearPath()
 	pathFolder:ClearAllChildren()
 end
 
--- Draws a line made of thin neon parts (non-collidable, so they never block anything)
-local function drawPath(waypoints: {PathWaypoint})
+local function drawPath(waypoints)
 	local lift = Vector3.new(0, 0.6, 0)
 	for i = 1, #waypoints - 1 do
 		local a = waypoints[i].Position + lift
@@ -123,13 +122,13 @@ local function drawPath(waypoints: {PathWaypoint})
 			seg.Material = Enum.Material.Neon
 			seg.Color = Color3.fromRGB(0, 200, 255)
 			seg.Size = Vector3.new(0.3, 0.3, dist)
-			seg.CFrame = CFrame.lookAt(a, b) * CFrame.new(0, 0, -dist / 2)
+			seg.CFrame = CFrame.new(a, b) * CFrame.new(0, 0, -dist / 2)
 			seg.Parent = pathFolder
 		end
 	end
 end
 
-local function computePath(startPos: Vector3, exit: Model)
+local function computePath(startPos, exit)
 	local path = PathfindingService:CreatePath({
 		AgentRadius = 2,
 		AgentHeight = 5,
@@ -144,31 +143,31 @@ local function computePath(startPos: Vector3, exit: Model)
 	return nil
 end
 
--- Draws a path to EVERY exit, returns the waypoints of the shortest one
 local function createPaths()
 	clearPath()
 	local root = getCharacter()
 	if not root then return nil end
 
-	local best, bestLength = nil, math.huge
-	for _, exit in getExits() do
+	local best = nil
+	local bestLength = math.huge
+	for _, exit in ipairs(getExits()) do
 		local waypoints = computePath(root.Position, exit)
 		if waypoints then
 			drawPath(waypoints)
 			local length = 0
 			for i = 1, #waypoints - 1 do
-				length += (waypoints[i + 1].Position - waypoints[i].Position).Magnitude
+				length = length + (waypoints[i + 1].Position - waypoints[i].Position).Magnitude
 			end
 			if length < bestLength then
-				best, bestLength = waypoints, length
+				best = waypoints
+				bestLength = length
 			end
 		end
 	end
 	return best
 end
 
--- Walks like a normal player (Humanoid:MoveTo + jumping when needed)
-local function walkAlong(waypoints: {PathWaypoint}, id: number): boolean
+local function walkAlong(waypoints, id)
 	local _, humanoid = getCharacter()
 	if not humanoid then return false end
 
@@ -196,7 +195,7 @@ gui.Name = "ExitPathGui"
 gui.ResetOnSpawn = false
 gui.Parent = player:WaitForChild("PlayerGui")
 
-local function makeButton(text: string, yOffset: number): TextButton
+local function makeButton(text, yOffset)
 	local btn = Instance.new("TextButton")
 	btn.Size = UDim2.fromOffset(150, 42)
 	btn.Position = UDim2.new(0, 15, 0.5, yOffset)
@@ -218,7 +217,7 @@ local moveBtn = makeButton("Move to Exit", -25)
 local pathBtn = makeButton("Create Path", 25)
 
 local function stopWalking()
-	walkId += 1
+	walkId = walkId + 1
 	moveBtn.Text = "Move to Exit"
 	local root, humanoid = getCharacter()
 	if root and humanoid then
@@ -239,7 +238,7 @@ moveBtn.MouseButton1Click:Connect(function()
 		return
 	end
 
-	walkId += 1
+	walkId = walkId + 1
 	local id = walkId
 	moveBtn.Text = "Stop"
 
