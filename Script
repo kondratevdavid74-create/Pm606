@@ -1,16 +1,28 @@
-local function highlightExit(obj: Instance)
-	if obj:IsA("Model") and obj.Name:lower() == "exit" then
-		local highlight = Instance.new("Highlight")
-		highlight.FillColor = Color3.fromRGB(0, 255, 0)
-		highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
-		highlight.FillTransparency = 0.5
-		highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-		highlight.Parent = obj
+local function createHighlight(model: Model, fill: Color3)
+	if model:FindFirstChildOfClass("Highlight") then return end -- avoid duplicates
+
+	local highlight = Instance.new("Highlight")
+	highlight.FillColor = fill
+	highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+	highlight.FillTransparency = 0.5
+	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.Parent = model
+end
+
+local function checkObject(obj: Instance)
+	if not obj:IsA("Model") then return end
+
+	local name = obj.Name:lower()
+
+	if name == "exit" then
+		createHighlight(obj, Color3.fromRGB(0, 255, 0)) -- green
+	elseif name:find("button", 1, true) then
+		createHighlight(obj, Color3.fromRGB(255, 255, 0)) -- yellow
 	end
 end
 
 for _, obj in workspace:GetDescendants() do
-	highlightExit(obj)
+	checkObject(obj)
 end
 
-workspace.DescendantAdded:Connect(highlightExit)
+workspace.DescendantAdded:Connect(checkObject)
