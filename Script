@@ -4,7 +4,9 @@ local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
 
--- every exit / button gets its own path color (repeats if you have more targets than colors)
+---------------------------------------------------------------------
+-- SETTINGS
+---------------------------------------------------------------------
 local EXIT_COLORS = {
 	{ name = "Cyan",    color = Color3.fromRGB(0, 200, 255) },
 	{ name = "Magenta", color = Color3.fromRGB(255, 70, 200) },
@@ -29,6 +31,17 @@ local BUTTON_COLORS = {
 local BUTTON_OFF_RED = 50
 
 local MAX_GOAL_TRIES = 8
+
+-- KEYBINDS (change any key here)
+local KEYS = {
+	exitSelect   = Enum.KeyCode.Z,
+	exitMove     = Enum.KeyCode.X,
+	exitPath     = Enum.KeyCode.C,
+	buttonSelect = Enum.KeyCode.V,
+	buttonMove   = Enum.KeyCode.B,
+	buttonPath   = Enum.KeyCode.N,
+	togglePanel  = Enum.KeyCode.H,
+}
 
 ---------------------------------------------------------------------
 -- HIGHLIGHTS (exit = green, button = yellow, off button = none)
@@ -198,7 +211,6 @@ local function hasButtonAncestor(obj)
 	return false
 end
 
--- only buttons that are "on" (still highlighted); one target per button
 local function getButtons()
 	local list = {}
 	for _, obj in ipairs(workspace:GetDescendants()) do
@@ -263,7 +275,6 @@ local function pathLength(waypoints)
 	return length
 end
 
--- true if nothing solid is between the two points (doors/gates and CanCollide-off parts are ignored)
 local function hasClearLine(from, to, ignoreList)
 	local list = {}
 	for _, v in ipairs(ignoreList) do
@@ -289,7 +300,6 @@ local function hasClearLine(from, to, ignoreList)
 	return false
 end
 
--- Floor points around the target. Spots with a clear line to its center come first.
 local function getGoalCandidates(target, startPos)
 	local cf, size = getBox(target)
 	local center = cf.Position
@@ -375,7 +385,6 @@ local function computePath(startPos, goalPos, radius)
 	return nil
 end
 
--- returns waypoints, clear (no wall between path end and target), fallbackGoal
 local function findPathToTarget(startPos, target)
 	local candidates = getGoalCandidates(target, startPos)
 	local tries = math.min(#candidates, MAX_GOAL_TRIES)
@@ -405,13 +414,15 @@ local function straightWaypoints(startPos, goal)
 	return list
 end
 
--- kinds: one for exits, one for buttons (each has its own selection and path folder)
 local exitKind = {
 	label = "Exit",
 	palette = EXIT_COLORS,
 	folder = exitFolder,
 	getTargets = getExits,
 	selected = nil,
+	selectKey = KEYS.exitSelect.Name,
+	moveKey = KEYS.exitMove.Name,
+	pathKey = KEYS.exitPath.Name,
 }
 
 local buttonKind = {
@@ -420,14 +431,15 @@ local buttonKind = {
 	folder = buttonFolder,
 	getTargets = getButtons,
 	selected = nil,
+	selectKey = KEYS.buttonSelect.Name,
+	moveKey = KEYS.buttonMove.Name,
+	pathKey = KEYS.buttonPath.Name,
 }
 
 local function paletteEntry(kind, index)
 	return kind.palette[(index - 1) % #kind.palette + 1]
 end
 
--- Draws a path to every target of this kind (or only the selected one).
--- Returns the waypoints to walk (shortest) and an info table for the status text.
 local function createPaths(kind)
 	kind.folder:ClearAllChildren()
 
@@ -524,7 +536,7 @@ gui.Parent = player:WaitForChild("PlayerGui")
 
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
-panel.Size = UDim2.fromOffset(124, 0)
+panel.Size = UDim2.fromOffset(150, 0)
 panel.AutomaticSize = Enum.AutomaticSize.Y
 panel.Position = UDim2.new(0, 12, 0.5, -90)
 panel.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
@@ -604,15 +616,15 @@ local function makeDivider(order)
 	line.Parent = panel
 end
 
-exitKind.selector = makeSelector("Exit: All", 2)
-exitKind.moveBtn = makeButton("Move to Exit", 3)
-exitKind.pathBtn = makeButton("Create Path", 4)
+exitKind.selector = makeSelector("[" .. exitKind.selectKey .. "] Exit: All", 2)
+exitKind.moveBtn = makeButton("Move to Exit [" .. exitKind.moveKey .. "]", 3)
+exitKind.pathBtn = makeButton("Create Path [" .. exitKind.pathKey .. "]", 4)
 
 makeDivider(5)
 
-buttonKind.selector = makeSelector("Button: All", 6)
-buttonKind.moveBtn = makeButton("Move to Button", 7)
-buttonKind.pathBtn = makeButton("Create Path", 8)
+buttonKind.selector = makeSelector("[" .. buttonKind.selectKey .. "] Button: All", 6)
+buttonKind.moveBtn = makeButton("Move to Button [" .. buttonKind.moveKey .. "]", 7)
+buttonKind.pathBtn = makeButton("Create Path [" .. buttonKind.pathKey .. "]", 8)
 
 local statusLabel = Instance.new("TextLabel")
 statusLabel.LayoutOrder = 9
@@ -627,22 +639,31 @@ statusLabel.Text = ""
 statusLabel.Visible = false
 statusLabel.Parent = panel
 
+local hint = Instance.new("TextLabel")
+hint.LayoutOrder = 10
+hint.Size = UDim2.new(1, 0, 0, 12)
+hint.BackgroundTransparency = 1
+hint.Font = Enum.Font.Gotham
+hint.TextSize = 9
+hint.TextColor3 = Color3.fromRGB(100, 100, 100)
+hint.Text = "[" .. KEYS.togglePanel.Name .. "] hide panel"
+hint.Parent = panel
+
 local function setStatus(text)
 	statusLabel.Text = text
 	statusLabel.Visible = text ~= ""
 end
 
 local function setMoveIdle(kind)
-	kind.moveBtn.Text = "Move to " .. kind.label
+	kind.moveBtn.Text = "Move to " .. kind.label .. " [" .. kind.moveKey .. "]"
 	kind.moveBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 38)
 end
 
 local function setMoveActive(kind)
-	kind.moveBtn.Text = "Stop"
+	kind.moveBtn.Text = "Stop [" .. kind.moveKey .. "]"
 	kind.moveBtn.BackgroundColor3 = Color3.fromRGB(110, 40, 40)
 end
 
--- shows the selected target's path color name (or "All")
 local function refreshSelector(kind)
 	local list = kind.getTargets()
 	local idx = nil
@@ -653,18 +674,18 @@ local function refreshSelector(kind)
 		end
 	end
 
+	local prefix = "[" .. kind.selectKey .. "] " .. kind.label .. ": "
 	if idx then
 		local entry = paletteEntry(kind, idx)
-		kind.selector.Text = kind.label .. ": " .. entry.name
+		kind.selector.Text = prefix .. entry.name
 		kind.selector.TextColor3 = entry.color
 	else
 		kind.selected = nil
-		kind.selector.Text = kind.label .. ": All"
+		kind.selector.Text = prefix .. "All"
 		kind.selector.TextColor3 = Color3.fromRGB(235, 235, 235)
 	end
 end
 
--- tap to cycle: All -> color 1 -> color 2 -> ... -> All
 local function cycleSelection(kind)
 	local list = kind.getTargets()
 	if #list == 0 then
@@ -723,7 +744,7 @@ UserInputService.InputChanged:Connect(function(input)
 end)
 
 ---------------------------------------------------------------------
--- BUTTON LOGIC
+-- BUTTON + KEY LOGIC
 ---------------------------------------------------------------------
 local activeKind = nil
 
@@ -759,18 +780,18 @@ local function statusFor(kind, info)
 end
 
 local function setupKind(kind)
-	kind.selector.MouseButton1Click:Connect(function()
+	local function doSelect()
 		cycleSelection(kind)
-	end)
+	end
 
-	kind.pathBtn.MouseButton1Click:Connect(function()
+	local function doPath()
 		stopWalking()
 		refreshSelector(kind)
 		local _, info = createPaths(kind)
 		setStatus(statusFor(kind, info))
-	end)
+	end
 
-	kind.moveBtn.MouseButton1Click:Connect(function()
+	local function doMove()
 		if activeKind == kind then
 			stopWalking()
 			setStatus("Stopped")
@@ -814,8 +835,38 @@ local function setupKind(kind)
 				end
 			end
 		end)
-	end)
+	end
+
+	kind.doSelect = doSelect
+	kind.doPath = doPath
+	kind.doMove = doMove
+
+	kind.selector.MouseButton1Click:Connect(doSelect)
+	kind.pathBtn.MouseButton1Click:Connect(doPath)
+	kind.moveBtn.MouseButton1Click:Connect(doMove)
 end
 
 setupKind(exitKind)
 setupKind(buttonKind)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+	if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+
+	local key = input.KeyCode
+	if key == KEYS.exitSelect then
+		exitKind.doSelect()
+	elseif key == KEYS.exitMove then
+		exitKind.doMove()
+	elseif key == KEYS.exitPath then
+		exitKind.doPath()
+	elseif key == KEYS.buttonSelect then
+		buttonKind.doSelect()
+	elseif key == KEYS.buttonMove then
+		buttonKind.doMove()
+	elseif key == KEYS.buttonPath then
+		buttonKind.doPath()
+	elseif key == KEYS.togglePanel then
+		panel.Visible = not panel.Visible
+	end
+end)
