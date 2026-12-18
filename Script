@@ -4,15 +4,25 @@ local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
 
--- every exit gets its own path color (repeats if you have more exits than colors)
+-- every exit / button gets its own path color (repeats if you have more targets than colors)
 local EXIT_COLORS = {
-	Color3.fromRGB(0, 200, 255),
-	Color3.fromRGB(255, 70, 200),
-	Color3.fromRGB(160, 110, 255),
-	Color3.fromRGB(255, 150, 40),
-	Color3.fromRGB(240, 240, 240),
-	Color3.fromRGB(255, 80, 80),
-	Color3.fromRGB(0, 120, 255),
+	{ name = "Cyan",    color = Color3.fromRGB(0, 200, 255) },
+	{ name = "Magenta", color = Color3.fromRGB(255, 70, 200) },
+	{ name = "Violet",  color = Color3.fromRGB(160, 110, 255) },
+	{ name = "Orange",  color = Color3.fromRGB(255, 150, 40) },
+	{ name = "White",   color = Color3.fromRGB(240, 240, 240) },
+	{ name = "Red",     color = Color3.fromRGB(255, 80, 80) },
+	{ name = "Blue",    color = Color3.fromRGB(0, 120, 255) },
+}
+
+local BUTTON_COLORS = {
+	{ name = "Yellow", color = Color3.fromRGB(255, 230, 0) },
+	{ name = "Lime",   color = Color3.fromRGB(150, 255, 50) },
+	{ name = "Salmon", color = Color3.fromRGB(255, 130, 110) },
+	{ name = "Mint",   color = Color3.fromRGB(80, 255, 170) },
+	{ name = "Gold",   color = Color3.fromRGB(200, 160, 40) },
+	{ name = "Sky",    color = Color3.fromRGB(140, 200, 255) },
+	{ name = "Peach",  color = Color3.fromRGB(255, 190, 140) },
 }
 
 -- a button counts as "off" when its color is below RGB(50, 0, 0)
@@ -146,12 +156,73 @@ end
 workspace.DescendantAdded:Connect(markPassThrough)
 
 ---------------------------------------------------------------------
+-- TARGETS (exits and buttons)
+---------------------------------------------------------------------
+local exitFolder = Instance.new("Folder")
+exitFolder.Name = "ExitPath"
+exitFolder.Parent = workspace
+
+local buttonFolder = Instance.new("Folder")
+buttonFolder.Name = "ButtonPath"
+buttonFolder.Parent = workspace
+
+local function getExits()
+	local list = {}
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if obj:IsA("Model") and obj.Name:lower() == "exit" then
+			table.insert(list, obj)
+		end
+	end
+	return list
+end
+
+local function isInsideCharacter(obj)
+	local current = obj
+	while current and current ~= workspace do
+		if current:IsA("Model") and current:FindFirstChildOfClass("Humanoid") then
+			return true
+		end
+		current = current.Parent
+	end
+	return false
+end
+
+local function hasButtonAncestor(obj)
+	local p = obj.Parent
+	while p and p ~= workspace do
+		if (p:IsA("Model") or p:IsA("BasePart")) and p.Name:lower():find("button", 1, true) then
+			return true
+		end
+		p = p.Parent
+	end
+	return false
+end
+
+-- only buttons that are "on" (still highlighted); one target per button
+local function getButtons()
+	local list = {}
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if (obj:IsA("Model") or obj:IsA("BasePart"))
+			and obj.Name:lower():find("button", 1, true)
+			and not hasButtonAncestor(obj)
+			and not isInsideCharacter(obj)
+			and not buttonIsOff(obj) then
+			table.insert(list, obj)
+		end
+	end
+	return list
+end
+
+local function getBox(target)
+	if target:IsA("Model") then
+		return target:GetBoundingBox()
+	end
+	return target.CFrame, target.Size
+end
+
+---------------------------------------------------------------------
 -- PATH SYSTEM
 ---------------------------------------------------------------------
-local pathFolder = Instance.new("Folder")
-pathFolder.Name = "ExitPath"
-pathFolder.Parent = workspace
-
 local walkId = 0
 local lastStatus = "Unknown"
 
@@ -161,21 +232,7 @@ local function getCharacter()
 	return char:FindFirstChild("HumanoidRootPart"), char:FindFirstChildOfClass("Humanoid")
 end
 
-local function getExits()
-	local exits = {}
-	for _, obj in ipairs(workspace:GetDescendants()) do
-		if obj:IsA("Model") and obj.Name:lower() == "exit" then
-			table.insert(exits, obj)
-		end
-	end
-	return exits
-end
-
-local function clearPath()
-	pathFolder:ClearAllChildren()
-end
-
-local function drawPath(waypoints, color, faded)
+local function drawPath(waypoints, color, faded, folder)
 	local lift = Vector3.new(0, 0.6, 0)
 	for i = 1, #waypoints - 1 do
 		local a = waypoints[i].Position + lift
@@ -193,7 +250,7 @@ local function drawPath(waypoints, color, faded)
 			seg.Transparency = faded and 0.55 or 0
 			seg.Size = Vector3.new(0.3, 0.3, dist)
 			seg.CFrame = CFrame.new(a, b) * CFrame.new(0, 0, -dist / 2)
-			seg.Parent = pathFolder
+			seg.Parent = folder
 		end
 	end
 end
@@ -224,20 +281,20 @@ local function hasClearLine(from, to, ignoreList)
 			return true
 		end
 		if isDoorOrGate(result.Instance) then
-			table.insert(list, result.Instance) -- door/gate: look through it
+			table.insert(list, result.Instance)
 		else
-			return false -- a wall
+			return false
 		end
 	end
 	return false
 end
 
--- Floor points around the exit. Spots with a clear line to the exit's center come first.
-local function getGoalCandidates(exit, startPos)
-	local cf, size = exit:GetBoundingBox()
+-- Floor points around the target. Spots with a clear line to its center come first.
+local function getGoalCandidates(target, startPos)
+	local cf, size = getBox(target)
 	local center = cf.Position
 
-	local ignore = { exit, pathFolder }
+	local ignore = { target, exitFolder, buttonFolder }
 	if player.Character then
 		table.insert(ignore, player.Character)
 	end
@@ -294,7 +351,7 @@ local function getGoalCandidates(exit, startPos)
 		return (a.pos - startPos).Magnitude < (b.pos - startPos).Magnitude
 	end)
 
-	table.insert(candidates, { pos = center, clear = false }) -- last resort
+	table.insert(candidates, { pos = center, clear = false })
 	return candidates
 end
 
@@ -318,9 +375,9 @@ local function computePath(startPos, goalPos, radius)
 	return nil
 end
 
--- returns waypoints, clear (no wall between path end and exit center), fallbackGoal
-local function findPathToExit(startPos, exit)
-	local candidates = getGoalCandidates(exit, startPos)
+-- returns waypoints, clear (no wall between path end and target), fallbackGoal
+local function findPathToTarget(startPos, target)
+	local candidates = getGoalCandidates(target, startPos)
 	local tries = math.min(#candidates, MAX_GOAL_TRIES)
 
 	for _, radius in ipairs({ 2, 1, 0.5 }) do
@@ -348,52 +405,81 @@ local function straightWaypoints(startPos, goal)
 	return list
 end
 
--- Draws a path to EVERY exit (each in its own color).
--- Returns the waypoints to walk (shortest path) and an info table for the status text.
-local function createPaths()
-	clearPath()
+-- kinds: one for exits, one for buttons (each has its own selection and path folder)
+local exitKind = {
+	label = "Exit",
+	palette = EXIT_COLORS,
+	folder = exitFolder,
+	getTargets = getExits,
+	selected = nil,
+}
+
+local buttonKind = {
+	label = "Button",
+	palette = BUTTON_COLORS,
+	folder = buttonFolder,
+	getTargets = getButtons,
+	selected = nil,
+}
+
+local function paletteEntry(kind, index)
+	return kind.palette[(index - 1) % #kind.palette + 1]
+end
+
+-- Draws a path to every target of this kind (or only the selected one).
+-- Returns the waypoints to walk (shortest) and an info table for the status text.
+local function createPaths(kind)
+	kind.folder:ClearAllChildren()
+
 	local root = getCharacter()
 	if not root then
 		return nil, { mode = "nochar" }
 	end
 
-	local exits = getExits()
-	if #exits == 0 then
-		return nil, { mode = "noexit" }
+	local list = kind.getTargets()
+	if #list == 0 then
+		return nil, { mode = "notarget" }
 	end
 
 	local feet = root.Position - Vector3.new(0, 2.5, 0)
 	local bestReal, bestRealLen = nil, math.huge
 	local bestFall, bestFallLen = nil, math.huge
-	local found, walled = 0, 0
+	local found, total, walled = 0, 0, 0
 
-	for index, exit in ipairs(exits) do
-		local color = EXIT_COLORS[(index - 1) % #EXIT_COLORS + 1]
-		local waypoints, clear, fallbackGoal = findPathToExit(root.Position, exit)
+	for index, target in ipairs(list) do
+		if kind.selected == nil or kind.selected == target then
+			total = total + 1
+			local color = paletteEntry(kind, index).color
+			local waypoints, clear, fallbackGoal = findPathToTarget(root.Position, target)
 
-		if waypoints then
-			found = found + 1
-			if not clear then
-				walled = walled + 1
-			end
-			drawPath(waypoints, color, false)
-			local len = pathLength(waypoints)
-			if len < bestRealLen then
-				bestReal = waypoints
-				bestRealLen = len
-			end
-		elseif fallbackGoal then
-			local fallback = straightWaypoints(feet, fallbackGoal)
-			drawPath(fallback, color, true) -- faded = straight line, no real route
-			local len = pathLength(fallback)
-			if len < bestFallLen then
-				bestFall = fallback
-				bestFallLen = len
+			if waypoints then
+				found = found + 1
+				if not clear then
+					walled = walled + 1
+				end
+				drawPath(waypoints, color, false, kind.folder)
+				local len = pathLength(waypoints)
+				if len < bestRealLen then
+					bestReal = waypoints
+					bestRealLen = len
+				end
+			elseif fallbackGoal then
+				local fallback = straightWaypoints(feet, fallbackGoal)
+				drawPath(fallback, color, true, kind.folder)
+				local len = pathLength(fallback)
+				if len < bestFallLen then
+					bestFall = fallback
+					bestFallLen = len
+				end
 			end
 		end
 	end
 
-	local info = { found = found, total = #exits, walled = walled }
+	if total == 0 then
+		return nil, { mode = "notarget" }
+	end
+
+	local info = { found = found, total = total, walled = walled }
 
 	if bestReal then
 		info.mode = "path"
@@ -438,9 +524,9 @@ gui.Parent = player:WaitForChild("PlayerGui")
 
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
-panel.Size = UDim2.fromOffset(110, 0)
+panel.Size = UDim2.fromOffset(124, 0)
 panel.AutomaticSize = Enum.AutomaticSize.Y
-panel.Position = UDim2.new(0, 12, 0.5, -50)
+panel.Position = UDim2.new(0, 12, 0.5, -90)
 panel.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
 panel.BackgroundTransparency = 0.15
 panel.BorderSizePixel = 0
@@ -500,11 +586,36 @@ local function makeButton(text, order)
 	return btn
 end
 
-local moveBtn = makeButton("Move to Exit", 2)
-local pathBtn = makeButton("Create Path", 3)
+local function makeSelector(text, order)
+	local btn = makeButton(text, order)
+	btn.Size = UDim2.new(1, 0, 0, 22)
+	btn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
+	btn.TextSize = 11
+	return btn
+end
+
+local function makeDivider(order)
+	local line = Instance.new("Frame")
+	line.LayoutOrder = order
+	line.Size = UDim2.new(1, -8, 0, 1)
+	line.BackgroundColor3 = Color3.fromRGB(70, 70, 70)
+	line.BackgroundTransparency = 0.4
+	line.BorderSizePixel = 0
+	line.Parent = panel
+end
+
+exitKind.selector = makeSelector("Exit: All", 2)
+exitKind.moveBtn = makeButton("Move to Exit", 3)
+exitKind.pathBtn = makeButton("Create Path", 4)
+
+makeDivider(5)
+
+buttonKind.selector = makeSelector("Button: All", 6)
+buttonKind.moveBtn = makeButton("Move to Button", 7)
+buttonKind.pathBtn = makeButton("Create Path", 8)
 
 local statusLabel = Instance.new("TextLabel")
-statusLabel.LayoutOrder = 4
+statusLabel.LayoutOrder = 9
 statusLabel.Size = UDim2.new(1, 0, 0, 0)
 statusLabel.AutomaticSize = Enum.AutomaticSize.Y
 statusLabel.BackgroundTransparency = 1
@@ -521,14 +632,65 @@ local function setStatus(text)
 	statusLabel.Visible = text ~= ""
 end
 
-local function setMoveIdle()
-	moveBtn.Text = "Move to Exit"
-	moveBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 38)
+local function setMoveIdle(kind)
+	kind.moveBtn.Text = "Move to " .. kind.label
+	kind.moveBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 38)
 end
 
-local function setMoveActive()
-	moveBtn.Text = "Stop"
-	moveBtn.BackgroundColor3 = Color3.fromRGB(110, 40, 40)
+local function setMoveActive(kind)
+	kind.moveBtn.Text = "Stop"
+	kind.moveBtn.BackgroundColor3 = Color3.fromRGB(110, 40, 40)
+end
+
+-- shows the selected target's path color name (or "All")
+local function refreshSelector(kind)
+	local list = kind.getTargets()
+	local idx = nil
+	for i, t in ipairs(list) do
+		if t == kind.selected then
+			idx = i
+			break
+		end
+	end
+
+	if idx then
+		local entry = paletteEntry(kind, idx)
+		kind.selector.Text = kind.label .. ": " .. entry.name
+		kind.selector.TextColor3 = entry.color
+	else
+		kind.selected = nil
+		kind.selector.Text = kind.label .. ": All"
+		kind.selector.TextColor3 = Color3.fromRGB(235, 235, 235)
+	end
+end
+
+-- tap to cycle: All -> color 1 -> color 2 -> ... -> All
+local function cycleSelection(kind)
+	local list = kind.getTargets()
+	if #list == 0 then
+		kind.selected = nil
+		refreshSelector(kind)
+		setStatus("No " .. kind.label:lower() .. " found")
+		return
+	end
+
+	local idx = 0
+	if kind.selected then
+		for i, t in ipairs(list) do
+			if t == kind.selected then
+				idx = i
+				break
+			end
+		end
+	end
+
+	idx = idx + 1
+	if idx > #list then
+		kind.selected = nil
+	else
+		kind.selected = list[idx]
+	end
+	refreshSelector(kind)
 end
 
 local dragging = false
@@ -563,18 +725,27 @@ end)
 ---------------------------------------------------------------------
 -- BUTTON LOGIC
 ---------------------------------------------------------------------
+local activeKind = nil
+
 local function stopWalking()
 	walkId = walkId + 1
-	setMoveIdle()
+	activeKind = nil
+	setMoveIdle(exitKind)
+	setMoveIdle(buttonKind)
 	local root, humanoid = getCharacter()
 	if root and humanoid then
 		humanoid:MoveTo(root.Position)
 	end
 end
 
-local function statusFor(info)
+local function statusFor(kind, info)
 	if not info or info.mode == "nochar" then return "No character" end
-	if info.mode == "noexit" then return "No exit model found" end
+	if info.mode == "notarget" then
+		if kind.label == "Button" then
+			return "No active button found"
+		end
+		return "No exit found"
+	end
 	if info.mode == "none" then return "No path found" end
 
 	local text = info.found .. "/" .. info.total .. " paths"
@@ -582,54 +753,69 @@ local function statusFor(info)
 		text = "No route: straight line"
 	end
 	if info.walled and info.walled > 0 then
-		text = text .. "\nWall near " .. info.walled .. " exit(s)"
+		text = text .. "\nWall near " .. info.walled .. " " .. kind.label:lower() .. "(s)"
 	end
 	return text
 end
 
-pathBtn.MouseButton1Click:Connect(function()
-	stopWalking()
-	local _, info = createPaths()
-	setStatus(statusFor(info))
-end)
-
-moveBtn.MouseButton1Click:Connect(function()
-	if moveBtn.Text == "Stop" then
-		stopWalking()
-		setStatus("Stopped")
-		return
-	end
-
-	walkId = walkId + 1
-	local id = walkId
-	setMoveActive()
-
-	task.spawn(function()
-		local arrived = false
-
-		for _ = 1, 5 do
-			if id ~= walkId then return end
-
-			local waypoints, info = createPaths()
-			if not waypoints then
-				setStatus(statusFor(info))
-				break
-			end
-
-			setStatus(info.mode == "fallback" and "Walking (straight)" or "Walking...")
-
-			if walkAlong(waypoints, id) then
-				arrived = true
-				clearPath()
-				break
-			end
-		end
-
-		if id == walkId then
-			setMoveIdle()
-			if arrived then
-				setStatus("Arrived")
-			end
-		end
+local function setupKind(kind)
+	kind.selector.MouseButton1Click:Connect(function()
+		cycleSelection(kind)
 	end)
-end)
+
+	kind.pathBtn.MouseButton1Click:Connect(function()
+		stopWalking()
+		refreshSelector(kind)
+		local _, info = createPaths(kind)
+		setStatus(statusFor(kind, info))
+	end)
+
+	kind.moveBtn.MouseButton1Click:Connect(function()
+		if activeKind == kind then
+			stopWalking()
+			setStatus("Stopped")
+			return
+		end
+
+		walkId = walkId + 1
+		local id = walkId
+		setMoveIdle(exitKind)
+		setMoveIdle(buttonKind)
+		activeKind = kind
+		setMoveActive(kind)
+		refreshSelector(kind)
+
+		task.spawn(function()
+			local arrived = false
+
+			for _ = 1, 5 do
+				if id ~= walkId then return end
+
+				local waypoints, info = createPaths(kind)
+				if not waypoints then
+					setStatus(statusFor(kind, info))
+					break
+				end
+
+				setStatus(info.mode == "fallback" and "Walking (straight)" or "Walking...")
+
+				if walkAlong(waypoints, id) then
+					arrived = true
+					kind.folder:ClearAllChildren()
+					break
+				end
+			end
+
+			if id == walkId then
+				activeKind = nil
+				setMoveIdle(kind)
+				if arrived then
+					setStatus("Arrived")
+				end
+			end
+		end)
+	end)
+end
+
+setupKind(exitKind)
+setupKind(buttonKind)
