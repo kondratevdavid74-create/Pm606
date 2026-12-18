@@ -4,11 +4,24 @@ local UserInputService = game:GetService("UserInputService")
 
 local player = Players.LocalPlayer
 
-local PATH_COLOR = Color3.fromRGB(0, 200, 255)
-local FALLBACK_COLOR = Color3.fromRGB(255, 150, 40)
+-- every exit gets its own path color (repeats if you have more exits than colors)
+local EXIT_COLORS = {
+	Color3.fromRGB(0, 200, 255),
+	Color3.fromRGB(255, 70, 200),
+	Color3.fromRGB(160, 110, 255),
+	Color3.fromRGB(255, 150, 40),
+	Color3.fromRGB(240, 240, 240),
+	Color3.fromRGB(255, 80, 80),
+	Color3.fromRGB(0, 120, 255),
+}
+
+-- a button counts as "off" when its color is below RGB(50, 0, 0)
+local BUTTON_OFF_RED = 50
+
+local MAX_GOAL_TRIES = 8
 
 ---------------------------------------------------------------------
--- HIGHLIGHTS (exit = green, button = yellow)
+-- HIGHLIGHTS (exit = green, button = yellow, off button = none)
 ---------------------------------------------------------------------
 local function createHighlight(obj, fill)
 	if obj:FindFirstChildOfClass("Highlight") then return end
@@ -22,6 +35,57 @@ local function createHighlight(obj, fill)
 	highlight.Parent = obj
 end
 
+local function colorIsOff(color)
+	local r = math.floor(color.R * 255 + 0.5)
+	local g = math.floor(color.G * 255 + 0.5)
+	local b = math.floor(color.B * 255 + 0.5)
+	return r < BUTTON_OFF_RED and g <= 0 and b <= 0
+end
+
+local function buttonIsOff(obj)
+	if obj:IsA("BasePart") then
+		return colorIsOff(obj.Color)
+	end
+	for _, d in ipairs(obj:GetDescendants()) do
+		if d:IsA("BasePart") and colorIsOff(d.Color) then
+			return true
+		end
+	end
+	return false
+end
+
+local function updateButton(obj)
+	local existing = obj:FindFirstChildOfClass("Highlight")
+	if buttonIsOff(obj) then
+		if existing then existing:Destroy() end
+	else
+		createHighlight(obj, Color3.fromRGB(255, 255, 0))
+	end
+end
+
+local watchedButtons = setmetatable({}, { __mode = "k" })
+
+local function watchButton(obj)
+	if watchedButtons[obj] then return end
+	watchedButtons[obj] = true
+
+	local function hook(part)
+		part:GetPropertyChangedSignal("Color"):Connect(function()
+			updateButton(obj)
+		end)
+	end
+
+	if obj:IsA("BasePart") then
+		hook(obj)
+	else
+		for _, d in ipairs(obj:GetDescendants()) do
+			if d:IsA("BasePart") then hook(d) end
+		end
+	end
+
+	updateButton(obj)
+end
+
 local function checkObject(obj)
 	if not (obj:IsA("Model") or obj:IsA("BasePart")) then return end
 	local name = obj.Name:lower()
@@ -29,7 +93,7 @@ local function checkObject(obj)
 	if obj:IsA("Model") and name == "exit" then
 		createHighlight(obj, Color3.fromRGB(0, 255, 0))
 	elseif name:find("button", 1, true) then
-		createHighlight(obj, Color3.fromRGB(255, 255, 0))
+		watchButton(obj)
 	end
 end
 
@@ -111,7 +175,7 @@ local function clearPath()
 	pathFolder:ClearAllChildren()
 end
 
-local function drawPath(waypoints, color)
+local function drawPath(waypoints, color, faded)
 	local lift = Vector3.new(0, 0.6, 0)
 	for i = 1, #waypoints - 1 do
 		local a = waypoints[i].Position + lift
@@ -126,6 +190,7 @@ local function drawPath(waypoints, color)
 			seg.CastShadow = false
 			seg.Material = Enum.Material.Neon
 			seg.Color = color
+			seg.Transparency = faded and 0.55 or 0
 			seg.Size = Vector3.new(0.3, 0.3, dist)
 			seg.CFrame = CFrame.new(a, b) * CFrame.new(0, 0, -dist / 2)
 			seg.Parent = pathFolder
@@ -141,45 +206,96 @@ local function pathLength(waypoints)
 	return length
 end
 
--- Floor points around (and under) the exit, closest to the player first
+-- true if nothing solid is between the two points (doors/gates and CanCollide-off parts are ignored)
+local function hasClearLine(from, to, ignoreList)
+	local list = {}
+	for _, v in ipairs(ignoreList) do
+		table.insert(list, v)
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.RespectCanCollide = true
+
+	for _ = 1, 8 do
+		params.FilterDescendantsInstances = list
+		local result = workspace:Raycast(from, to - from, params)
+		if not result then
+			return true
+		end
+		if isDoorOrGate(result.Instance) then
+			table.insert(list, result.Instance) -- door/gate: look through it
+		else
+			return false -- a wall
+		end
+	end
+	return false
+end
+
+-- Floor points around the exit. Spots with a clear line to the exit's center come first.
 local function getGoalCandidates(exit, startPos)
 	local cf, size = exit:GetBoundingBox()
+	local center = cf.Position
 
 	local ignore = { exit, pathFolder }
 	if player.Character then
 		table.insert(ignore, player.Character)
 	end
 
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = ignore
-	params.RespectCanCollide = true
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = ignore
+	rayParams.RespectCanCollide = true
 
-	local r = math.sqrt(size.X * size.X + size.Z * size.Z) / 2 + 3
-	local offsets = {
-		Vector3.new(0, 0, 0),
-		Vector3.new(r, 0, 0), Vector3.new(-r, 0, 0),
-		Vector3.new(0, 0, r), Vector3.new(0, 0, -r),
-		Vector3.new(r, 0, r), Vector3.new(-r, 0, r),
-		Vector3.new(r, 0, -r), Vector3.new(-r, 0, -r),
-	}
+	local overlap = OverlapParams.new()
+	overlap.FilterType = Enum.RaycastFilterType.Exclude
+	overlap.FilterDescendantsInstances = ignore
+	overlap.RespectCanCollide = true
 
-	local bottomY = cf.Position.Y - size.Y / 2
-	local points = {}
-	for _, offset in ipairs(offsets) do
-		local origin = Vector3.new(cf.Position.X + offset.X, bottomY + 4, cf.Position.Z + offset.Z)
-		local result = workspace:Raycast(origin, Vector3.new(0, -40, 0), params)
-		if result then
-			table.insert(points, result.Position)
+	local function hasRoom(pos)
+		local parts = workspace:GetPartBoundsInBox(
+			CFrame.new(pos + Vector3.new(0, 3.5, 0)),
+			Vector3.new(2, 5, 2),
+			overlap
+		)
+		for _, p in ipairs(parts) do
+			if not isDoorOrGate(p) then
+				return false
+			end
+		end
+		return true
+	end
+
+	local baseR = math.sqrt(size.X * size.X + size.Z * size.Z) / 2 + 3
+	local bottomY = center.Y - size.Y / 2
+	local candidates = {}
+
+	for _, ring in ipairs({ 0, baseR, baseR + 6 }) do
+		local count = (ring == 0) and 1 or 12
+		for i = 1, count do
+			local angle = (i / count) * math.pi * 2
+			local x = center.X + math.cos(angle) * ring
+			local z = center.Z + math.sin(angle) * ring
+
+			local result = workspace:Raycast(Vector3.new(x, bottomY + 4, z), Vector3.new(0, -40, 0), rayParams)
+			if result and hasRoom(result.Position) then
+				table.insert(candidates, {
+					pos = result.Position,
+					clear = hasClearLine(result.Position + Vector3.new(0, 3, 0), center, ignore),
+				})
+			end
 		end
 	end
 
-	table.sort(points, function(a, b)
-		return (a - startPos).Magnitude < (b - startPos).Magnitude
+	table.sort(candidates, function(a, b)
+		if a.clear ~= b.clear then
+			return a.clear
+		end
+		return (a.pos - startPos).Magnitude < (b.pos - startPos).Magnitude
 	end)
 
-	table.insert(points, cf.Position) -- last resort: the exit's own center
-	return points
+	table.insert(candidates, { pos = center, clear = false }) -- last resort
+	return candidates
 end
 
 local function computePath(startPos, goalPos, radius)
@@ -202,20 +318,23 @@ local function computePath(startPos, goalPos, radius)
 	return nil
 end
 
+-- returns waypoints, clear (no wall between path end and exit center), fallbackGoal
 local function findPathToExit(startPos, exit)
 	local candidates = getGoalCandidates(exit, startPos)
+	local tries = math.min(#candidates, MAX_GOAL_TRIES)
+
 	for _, radius in ipairs({ 2, 1, 0.5 }) do
-		for _, goal in ipairs(candidates) do
-			local waypoints = computePath(startPos, goal, radius)
+		for i = 1, tries do
+			local candidate = candidates[i]
+			local waypoints = computePath(startPos, candidate.pos, radius)
 			if waypoints then
-				return waypoints
+				return waypoints, candidate.clear, nil
 			end
 		end
 	end
-	return nil, candidates[1]
+	return nil, nil, candidates[1].pos
 end
 
--- Straight line split into short steps (used only when no route exists)
 local function straightWaypoints(startPos, goal)
 	local list = {}
 	local dir = goal - startPos
@@ -229,31 +348,43 @@ local function straightWaypoints(startPos, goal)
 	return list
 end
 
--- returns waypoints, mode ("path" / "fallback" / "noexit" / nil)
+-- Draws a path to EVERY exit (each in its own color).
+-- Returns the waypoints to walk (shortest path) and an info table for the status text.
 local function createPaths()
 	clearPath()
 	local root = getCharacter()
-	if not root then return nil, nil end
+	if not root then
+		return nil, { mode = "nochar" }
+	end
 
 	local exits = getExits()
-	if #exits == 0 then return nil, "noexit" end
+	if #exits == 0 then
+		return nil, { mode = "noexit" }
+	end
 
+	local feet = root.Position - Vector3.new(0, 2.5, 0)
 	local bestReal, bestRealLen = nil, math.huge
 	local bestFall, bestFallLen = nil, math.huge
+	local found, walled = 0, 0
 
-	for _, exit in ipairs(exits) do
-		local waypoints, nearestGoal = findPathToExit(root.Position, exit)
+	for index, exit in ipairs(exits) do
+		local color = EXIT_COLORS[(index - 1) % #EXIT_COLORS + 1]
+		local waypoints, clear, fallbackGoal = findPathToExit(root.Position, exit)
+
 		if waypoints then
-			drawPath(waypoints, PATH_COLOR)
+			found = found + 1
+			if not clear then
+				walled = walled + 1
+			end
+			drawPath(waypoints, color, false)
 			local len = pathLength(waypoints)
 			if len < bestRealLen then
 				bestReal = waypoints
 				bestRealLen = len
 			end
-		elseif nearestGoal then
-			local feet = root.Position - Vector3.new(0, 2.5, 0)
-			local fallback = straightWaypoints(feet, nearestGoal)
-			drawPath(fallback, FALLBACK_COLOR)
+		elseif fallbackGoal then
+			local fallback = straightWaypoints(feet, fallbackGoal)
+			drawPath(fallback, color, true) -- faded = straight line, no real route
 			local len = pathLength(fallback)
 			if len < bestFallLen then
 				bestFall = fallback
@@ -262,14 +393,19 @@ local function createPaths()
 		end
 	end
 
+	local info = { found = found, total = #exits, walled = walled }
+
 	if bestReal then
-		return bestReal, "path"
+		info.mode = "path"
+		return bestReal, info
 	end
 	if bestFall then
 		warn("No walkable route found (" .. lastStatus .. "), using straight line")
-		return bestFall, "fallback"
+		info.mode = "fallback"
+		return bestFall, info
 	end
-	return nil, nil
+	info.mode = "none"
+	return nil, info
 end
 
 local function walkAlong(waypoints, id)
@@ -333,7 +469,6 @@ layout.SortOrder = Enum.SortOrder.LayoutOrder
 layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
 layout.Parent = panel
 
--- drag handle
 local header = Instance.new("TextLabel")
 header.Name = "Header"
 header.LayoutOrder = 1
@@ -370,12 +505,13 @@ local pathBtn = makeButton("Create Path", 3)
 
 local statusLabel = Instance.new("TextLabel")
 statusLabel.LayoutOrder = 4
-statusLabel.Size = UDim2.new(1, 0, 0, 12)
+statusLabel.Size = UDim2.new(1, 0, 0, 0)
+statusLabel.AutomaticSize = Enum.AutomaticSize.Y
 statusLabel.BackgroundTransparency = 1
 statusLabel.Font = Enum.Font.Gotham
 statusLabel.TextSize = 10
 statusLabel.TextColor3 = Color3.fromRGB(140, 140, 140)
-statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+statusLabel.TextWrapped = true
 statusLabel.Text = ""
 statusLabel.Visible = false
 statusLabel.Parent = panel
@@ -395,7 +531,6 @@ local function setMoveActive()
 	moveBtn.BackgroundColor3 = Color3.fromRGB(110, 40, 40)
 end
 
--- dragging (mouse + touch)
 local dragging = false
 local dragStart = nil
 local startPos = nil
@@ -437,17 +572,25 @@ local function stopWalking()
 	end
 end
 
-local function statusFor(mode)
-	if mode == "path" then return "Path ready" end
-	if mode == "fallback" then return "No route: straight line" end
-	if mode == "noexit" then return "No exit model found" end
-	return "No character"
+local function statusFor(info)
+	if not info or info.mode == "nochar" then return "No character" end
+	if info.mode == "noexit" then return "No exit model found" end
+	if info.mode == "none" then return "No path found" end
+
+	local text = info.found .. "/" .. info.total .. " paths"
+	if info.mode == "fallback" then
+		text = "No route: straight line"
+	end
+	if info.walled and info.walled > 0 then
+		text = text .. "\nWall near " .. info.walled .. " exit(s)"
+	end
+	return text
 end
 
 pathBtn.MouseButton1Click:Connect(function()
 	stopWalking()
-	local _, mode = createPaths()
-	setStatus(statusFor(mode))
+	local _, info = createPaths()
+	setStatus(statusFor(info))
 end)
 
 moveBtn.MouseButton1Click:Connect(function()
@@ -467,13 +610,13 @@ moveBtn.MouseButton1Click:Connect(function()
 		for _ = 1, 5 do
 			if id ~= walkId then return end
 
-			local waypoints, mode = createPaths()
+			local waypoints, info = createPaths()
 			if not waypoints then
-				setStatus(statusFor(mode))
+				setStatus(statusFor(info))
 				break
 			end
 
-			setStatus(mode == "fallback" and "Walking (straight)" or "Walking...")
+			setStatus(info.mode == "fallback" and "Walking (straight)" or "Walking...")
 
 			if walkAlong(waypoints, id) then
 				arrived = true
