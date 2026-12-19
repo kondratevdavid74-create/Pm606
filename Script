@@ -2,6 +2,8 @@ local Players = game:GetService("Players")
 local PathfindingService = game:GetService("PathfindingService")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
 
@@ -30,22 +32,34 @@ local BUTTON_COLORS = {
 
 -- a button counts as "off" when its color is below RGB(50, 0, 0)
 local BUTTON_OFF_RED = 50
-
 local MAX_GOAL_TRIES = 8
 
--- AUTOBOSS / ENTITIES / RADAR SETTINGS
-local BOSS_NAME = "smilingwinner"  -- the boss: matches "Smiling Winner", "SmilingWinner", "smiling_winner"...
-local ENTITY_NAME = "smiler"       -- ONLY smilers. "smile", "smiling" and the boss do NOT count
-local BOSS_UP_DEFAULT = 5          -- studs above the boss (also editable in the panel)
+-- names (ignore case / spaces / _ / -, use "contains")
+local BOSS_NAME = "smilingwinner"   -- the boss
+local ENTITY_NAME = "smiler"        -- ONLY smilers (boss, "smile", "smiling" do not count)
+local XRAY_NAME = "wall"            -- xray makes parts named exactly this see-through
+local XRAY_TRANSPARENCY = 0.8
 
-local CEILING_HEIGHT = 5.5         -- parts starting higher than this above the floor = ceiling
-local STEP_HEIGHT = 1.5            -- parts lower than this above the floor = floor
-local FLOOR_TOLERANCE = 1.5        -- floor top must be this close to your feet level
-local SHOW_CEILING = false         -- ceilings are ALWAYS ignored; true = draw them very faint
-local MAP_SIZE = 280               -- radar size in pixels
-local MAP_PAD = 30                 -- studs of margin around player / exit / button
-local MAX_MAP_PART = 600           -- parts wider than this (baseplates) are not drawn
-local MAX_MAP_PARTS = 6000         -- safety cap against lag
+-- autoboss
+local BOSS_MODES = { "Above", "Below", "Behind" }
+local BOSS_DIST_DEFAULT = 5
+
+-- antilava: parts whose name (or parent name) contains one of these get CanTouch=false
+local HAZARD_WORDS = { "lava", "kill", "damage", "hurt", "spike", "acid", "death", "fire" }
+
+-- smiler avoid for the pathfinder
+local AVOID_RADIUS_DEFAULT = 12     -- studs around each smiler the path must stay out of
+local AVOID_UPDATE = 2              -- seconds between rebuilding the route while walking
+
+-- radar
+local CEILING_HEIGHT = 5.5          -- parts starting higher than this above the floor = ceiling
+local STEP_HEIGHT = 1.5             -- parts lower than this above the floor = floor
+local FLOOR_TOLERANCE = 1.5
+local SHOW_CEILING = false          -- ceilings are ALWAYS ignored; true = draw them very faint
+local MAP_SIZE = 280
+local MAP_PAD = 30
+local MAX_MAP_PART = 600
+local MAX_MAP_PARTS = 6000
 
 -- KEYBINDS (change any key here)
 local KEYS = {
@@ -56,15 +70,74 @@ local KEYS = {
 	buttonMove   = Enum.KeyCode.B,
 	buttonPath   = Enum.KeyCode.N,
 	togglePanel  = Enum.KeyCode.H,
+	exitTp       = Enum.KeyCode.T,
+	buttonTp     = Enum.KeyCode.Y,
 	noclip       = Enum.KeyCode.G,
+	infJump      = Enum.KeyCode.I,
+	antiLava     = Enum.KeyCode.U,
 	autoBoss     = Enum.KeyCode.J,
-	radar        = Enum.KeyCode.M,
+	bossMode     = Enum.KeyCode.K,
+	smilerAvoid  = Enum.KeyCode.R,
+	fullbright   = Enum.KeyCode.O,
+	noFog        = Enum.KeyCode.P,
+	xray         = Enum.KeyCode.F,
 	clearEsp     = Enum.KeyCode.L,
+	radar        = Enum.KeyCode.M,
+	notify       = Enum.KeyCode.Minus,
+	prevTab      = Enum.KeyCode.LeftBracket,
+	nextTab      = Enum.KeyCode.RightBracket,
+}
+
+-- feature states
+local S = {
+	noclip = false,
+	infJump = false,
+	antiLava = false,
+	autoBoss = false,
+	bossMode = 1,
+	bossDist = BOSS_DIST_DEFAULT,
+	avoid = true,
+	avoidRadius = AVOID_RADIUS_DEFAULT,
+	fullbright = false,
+	noFog = false,
+	xray = false,
+	radar = false,
+	autoNotify = false,
 }
 
 ---------------------------------------------------------------------
+-- HELPERS
+---------------------------------------------------------------------
+local function normName(s)
+	return (s:lower():gsub("[%s_%-%.]", ""))
+end
+
+local function isPlayerCharacterPart(obj)
+	local p = obj
+	while p and p ~= workspace do
+		if p:IsA("Model") and Players:GetPlayerFromCharacter(p) then
+			return true
+		end
+		p = p.Parent
+	end
+	return false
+end
+
+local function getCharacter()
+	local char = player.Character
+	if not char then return nil, nil end
+	return char:FindFirstChild("HumanoidRootPart"), char:FindFirstChildOfClass("Humanoid")
+end
+
+local function getBox(target)
+	if target:IsA("Model") then
+		return target:GetBoundingBox()
+	end
+	return target.CFrame, target.Size
+end
+
+---------------------------------------------------------------------
 -- HIGHLIGHTS (exit = green, button = yellow, off button = none)
--- can be switched on/off from the panel (ESP Exit / ESP Btn)
 ---------------------------------------------------------------------
 local espOn = { ExitESP = true, ButtonESP = true }
 local espSets = {
@@ -217,6 +290,10 @@ local buttonFolder = Instance.new("Folder")
 buttonFolder.Name = "ButtonPath"
 buttonFolder.Parent = workspace
 
+local dangerFolder = Instance.new("Folder")
+dangerFolder.Name = "DangerZones"
+dangerFolder.Parent = workspace
+
 local function getExits()
 	local list = {}
 	for _, obj in ipairs(workspace:GetDescendants()) do
@@ -263,11 +340,110 @@ local function getButtons()
 	return list
 end
 
-local function getBox(target)
-	if target:IsA("Model") then
-		return target:GetBoundingBox()
+---------------------------------------------------------------------
+-- SMILERS / BOSS + DANGER ZONES (for smiler avoid)
+---------------------------------------------------------------------
+-- only real smilers: "smiler" in the name. The boss is never counted.
+local function findEntities()
+	local list = {}
+	local matched = {}
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if obj:IsA("Model") or obj:IsA("BasePart") then
+			local n = normName(obj.Name)
+			if n:find(ENTITY_NAME, 1, true)
+				and not n:find(BOSS_NAME, 1, true)
+				and not isPlayerCharacterPart(obj)
+				and not obj:IsDescendantOf(dangerFolder) then
+				local nested = false
+				local p = obj.Parent
+				while p and p ~= workspace do
+					if matched[p] then
+						nested = true
+						break
+					end
+					p = p.Parent
+				end
+				if not nested then
+					matched[obj] = true
+					table.insert(list, obj)
+				end
+			end
+		end
 	end
-	return target.CFrame, target.Size
+	return list
+end
+
+local function findBoss()
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if (obj:IsA("Model") or obj:IsA("BasePart"))
+			and normName(obj.Name):find(BOSS_NAME, 1, true)
+			and not isPlayerCharacterPart(obj) then
+			local top = obj
+			while top.Parent and top.Parent ~= workspace
+				and normName(top.Parent.Name):find(BOSS_NAME, 1, true) do
+				top = top.Parent
+			end
+			return top
+		end
+	end
+	return nil
+end
+
+local function entityPos(obj)
+	if obj:IsA("BasePart") then
+		return obj.Position
+	end
+	return obj:GetPivot().Position
+end
+
+local dangerParts = {}
+
+local function clearDanger()
+	for inst, p in pairs(dangerParts) do
+		p:Destroy()
+		dangerParts[inst] = nil
+	end
+end
+
+-- one invisible "Danger" region (PathfindingModifier) around every smiler
+local function updateDanger()
+	if not S.avoid then
+		clearDanger()
+		return 0
+	end
+
+	local list = findEntities()
+	local seen = {}
+	for _, e in ipairs(list) do
+		if e.Parent then
+			seen[e] = true
+			local part = dangerParts[e]
+			if not part then
+				part = Instance.new("Part")
+				part.Name = "Zone"
+				part.Anchored = true
+				part.CanCollide = false
+				part.CanTouch = false
+				part.CanQuery = true
+				part.CastShadow = false
+				part.Transparency = 1
+				local mod = Instance.new("PathfindingModifier")
+				mod.Label = "Danger"
+				mod.Parent = part
+				part.Parent = dangerFolder
+				dangerParts[e] = part
+			end
+			part.Size = Vector3.new(S.avoidRadius * 2, 14, S.avoidRadius * 2)
+			part.Position = entityPos(e)
+		end
+	end
+	for inst, p in pairs(dangerParts) do
+		if not seen[inst] then
+			p:Destroy()
+			dangerParts[inst] = nil
+		end
+	end
+	return #list
 end
 
 ---------------------------------------------------------------------
@@ -275,12 +451,6 @@ end
 ---------------------------------------------------------------------
 local walkId = 0
 local lastStatus = "Unknown"
-
-local function getCharacter()
-	local char = player.Character
-	if not char then return nil, nil end
-	return char:FindFirstChild("HumanoidRootPart"), char:FindFirstChildOfClass("Humanoid")
-end
 
 local function drawPath(waypoints, color, faded, folder)
 	local lift = Vector3.new(0, 0.6, 0)
@@ -342,7 +512,7 @@ local function getGoalCandidates(target, startPos)
 	local cf, size = getBox(target)
 	local center = cf.Position
 
-	local ignore = { target, exitFolder, buttonFolder }
+	local ignore = { target, exitFolder, buttonFolder, dangerFolder }
 	if player.Character then
 		table.insert(ignore, player.Character)
 	end
@@ -403,12 +573,16 @@ local function getGoalCandidates(target, startPos)
 	return candidates
 end
 
-local function computePath(startPos, goalPos, radius)
-	local path = PathfindingService:CreatePath({
+local function computePath(startPos, goalPos, radius, avoid)
+	local params = {
 		AgentRadius = radius,
 		AgentHeight = 5,
 		AgentCanJump = true,
-	})
+	}
+	if avoid then
+		params.Costs = { Danger = math.huge } -- smiler zones are impassable
+	end
+	local path = PathfindingService:CreatePath(params)
 	local ok = pcall(function()
 		path:ComputeAsync(startPos, goalPos)
 	end)
@@ -423,20 +597,43 @@ local function computePath(startPos, goalPos, radius)
 	return nil
 end
 
+-- returns: waypoints, clear, fallbackGoal, safeRoute
+-- safeRoute: true  = smiler avoidance active and a safe route was found
+--            false = avoidance active but no safe route existed (route ignores smilers)
+--            nil   = avoidance off / no smilers
 local function findPathToTarget(startPos, target)
 	local candidates = getGoalCandidates(target, startPos)
 	local tries = math.min(#candidates, MAX_GOAL_TRIES)
 
-	for _, radius in ipairs({ 2, 1, 0.5 }) do
-		for i = 1, tries do
-			local candidate = candidates[i]
-			local waypoints = computePath(startPos, candidate.pos, radius)
-			if waypoints then
-				return waypoints, candidate.clear, nil
+	local function attempt(avoid)
+		for _, radius in ipairs({ 2, 1, 0.5 }) do
+			for i = 1, tries do
+				local candidate = candidates[i]
+				local waypoints = computePath(startPos, candidate.pos, radius, avoid)
+				if waypoints then
+					return waypoints, candidate.clear
+				end
 			end
 		end
+		return nil
 	end
-	return nil, nil, candidates[1].pos
+
+	local avoiding = S.avoid and next(dangerParts) ~= nil
+	if avoiding then
+		local w, clear = attempt(true)
+		if w then
+			return w, clear, nil, true
+		end
+	end
+
+	local w, clear = attempt(false)
+	if w then
+		if avoiding then
+			return w, clear, nil, false
+		end
+		return w, clear, nil, nil
+	end
+	return nil, nil, candidates[1].pos, nil
 end
 
 local function straightWaypoints(startPos, goal)
@@ -495,17 +692,23 @@ local function createPaths(kind)
 	local bestReal, bestRealLen = nil, math.huge
 	local bestFall, bestFallLen = nil, math.huge
 	local found, total, walled = 0, 0, 0
+	local safe, unsafe = 0, 0
 
 	for index, target in ipairs(list) do
 		if kind.selected == nil or kind.selected == target then
 			total = total + 1
 			local color = paletteEntry(kind, index).color
-			local waypoints, clear, fallbackGoal = findPathToTarget(root.Position, target)
+			local waypoints, clear, fallbackGoal, safeRoute = findPathToTarget(root.Position, target)
 
 			if waypoints then
 				found = found + 1
 				if not clear then
 					walled = walled + 1
+				end
+				if safeRoute == true then
+					safe = safe + 1
+				elseif safeRoute == false then
+					unsafe = unsafe + 1
 				end
 				drawPath(waypoints, color, false, kind.folder)
 				local len = pathLength(waypoints)
@@ -529,7 +732,7 @@ local function createPaths(kind)
 		return nil, { mode = "notarget" }
 	end
 
-	local info = { found = found, total = total, walled = walled }
+	local info = { found = found, total = total, walled = walled, safe = safe, unsafe = unsafe }
 
 	if bestReal then
 		info.mode = "path"
@@ -544,12 +747,17 @@ local function createPaths(kind)
 	return nil, info
 end
 
-local function walkAlong(waypoints, id)
+-- returns true (arrived), false (failed/stopped) or "replan" (time to rebuild the route)
+local function walkAlong(waypoints, id, replanAfter)
 	local _, humanoid = getCharacter()
 	if not humanoid then return false end
 
+	local started = os.clock()
 	for i = 2, #waypoints do
 		if id ~= walkId or humanoid.Health <= 0 then return false end
+		if replanAfter and os.clock() - started >= replanAfter then
+			return "replan"
+		end
 
 		local wp = waypoints[i]
 		if wp.Action == Enum.PathWaypointAction.Jump then
@@ -565,8 +773,11 @@ local function walkAlong(waypoints, id)
 end
 
 ---------------------------------------------------------------------
--- UI (small, minimal, draggable by the top bar)
+-- UI (tabs so the panel stays small)
 ---------------------------------------------------------------------
+local UI = {}
+local Act = {}
+
 local gui = Instance.new("ScreenGui")
 gui.Name = "ExitPathGui"
 gui.ResetOnSpawn = false
@@ -574,7 +785,7 @@ gui.Parent = player:WaitForChild("PlayerGui")
 
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
-panel.Size = UDim2.fromOffset(170, 0)
+panel.Size = UDim2.fromOffset(190, 0)
 panel.AutomaticSize = Enum.AutomaticSize.Y
 panel.Position = UDim2.new(0, 12, 0.5, -150)
 panel.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
@@ -620,7 +831,7 @@ header.Parent = panel
 local COLOR_IDLE = Color3.fromRGB(38, 38, 38)
 local COLOR_ON = Color3.fromRGB(35, 110, 60)
 
-local function makeButton(text, order)
+local function makeButton(parent, text, order)
 	local btn = Instance.new("TextButton")
 	btn.LayoutOrder = order
 	btn.Size = UDim2.new(1, 0, 0, 26)
@@ -629,8 +840,9 @@ local function makeButton(text, order)
 	btn.TextColor3 = Color3.fromRGB(235, 235, 235)
 	btn.Font = Enum.Font.GothamMedium
 	btn.TextSize = 12
+	btn.TextWrapped = true
 	btn.Text = text
-	btn.Parent = panel
+	btn.Parent = parent
 
 	local corner = Instance.new("UICorner")
 	corner.CornerRadius = UDim.new(0, 6)
@@ -639,25 +851,25 @@ local function makeButton(text, order)
 	return btn
 end
 
-local function makeSelector(text, order)
-	local btn = makeButton(text, order)
+local function makeSelector(parent, text, order)
+	local btn = makeButton(parent, text, order)
 	btn.Size = UDim2.new(1, 0, 0, 22)
 	btn.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
 	btn.TextSize = 11
 	return btn
 end
 
-local function makeDivider(order)
+local function makeDivider(parent, order)
 	local line = Instance.new("Frame")
 	line.LayoutOrder = order
 	line.Size = UDim2.new(1, -8, 0, 1)
 	line.BackgroundColor3 = Color3.fromRGB(70, 70, 70)
 	line.BackgroundTransparency = 0.4
 	line.BorderSizePixel = 0
-	line.Parent = panel
+	line.Parent = parent
 end
 
-local function makeTextBox(placeholder, order, text)
+local function makeTextBox(parent, placeholder, order, text)
 	local box = Instance.new("TextBox")
 	box.LayoutOrder = order
 	box.Size = UDim2.new(1, 0, 0, 22)
@@ -670,7 +882,7 @@ local function makeTextBox(placeholder, order, text)
 	box.PlaceholderColor3 = Color3.fromRGB(110, 110, 110)
 	box.PlaceholderText = placeholder
 	box.Text = text or ""
-	box.Parent = panel
+	box.Parent = parent
 
 	local corner = Instance.new("UICorner")
 	corner.CornerRadius = UDim.new(0, 6)
@@ -679,12 +891,12 @@ local function makeTextBox(placeholder, order, text)
 	return box
 end
 
-local function makeRow(order)
+local function makeRow(parent, order)
 	local row = Instance.new("Frame")
 	row.LayoutOrder = order
 	row.Size = UDim2.new(1, 0, 0, 24)
 	row.BackgroundTransparency = 1
-	row.Parent = panel
+	row.Parent = parent
 
 	local rl = Instance.new("UIListLayout")
 	rl.FillDirection = Enum.FillDirection.Horizontal
@@ -695,9 +907,9 @@ local function makeRow(order)
 	return row
 end
 
-local function makeRowButton(row, text)
+local function makeRowButton(row, text, n)
 	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(0.5, -2, 1, 0)
+	btn.Size = UDim2.new(1 / n, -4 * (n - 1) / n, 1, 0)
 	btn.BackgroundColor3 = COLOR_IDLE
 	btn.BorderSizePixel = 0
 	btn.TextColor3 = Color3.fromRGB(235, 235, 235)
@@ -713,34 +925,83 @@ local function makeRowButton(row, text)
 	return btn
 end
 
-exitKind.selector = makeSelector("[" .. exitKind.selectKey .. "] Exit: All", 2)
-exitKind.moveBtn = makeButton("Move to Exit [" .. exitKind.moveKey .. "]", 3)
-exitKind.pathBtn = makeButton("Create Path [" .. exitKind.pathKey .. "]", 4)
+local function paintToggle(btn, text, on)
+	btn.Text = text .. ": " .. (on and "ON" or "OFF")
+	btn.BackgroundColor3 = on and COLOR_ON or COLOR_IDLE
+end
 
-makeDivider(5)
+-- tabs
+local TAB_NAMES = { "Path", "Auto", "Vis", "Move", "Info" }
+local tabButtons, tabFrames = {}, {}
+local tabBar = makeRow(panel, 2)
 
-buttonKind.selector = makeSelector("[" .. buttonKind.selectKey .. "] Button: All", 6)
-buttonKind.moveBtn = makeButton("Move to Button [" .. buttonKind.moveKey .. "]", 7)
-buttonKind.pathBtn = makeButton("Create Path [" .. buttonKind.pathKey .. "]", 8)
+for i, name in ipairs(TAB_NAMES) do
+	tabButtons[i] = makeRowButton(tabBar, name, #TAB_NAMES)
 
--- new controls --------------------------------------------------------
-makeDivider(11)
-local noclipBtn = makeButton("", 12)
-local bossBtn = makeButton("", 13)
-local upBox = makeTextBox("up studs above boss", 14, tostring(BOSS_UP_DEFAULT))
-local espRow = makeRow(15)
-local espExitBtn = makeRowButton(espRow, "")
-local espButtonBtn = makeRowButton(espRow, "")
+	local f = Instance.new("Frame")
+	f.LayoutOrder = 3
+	f.Size = UDim2.new(1, 0, 0, 0)
+	f.AutomaticSize = Enum.AutomaticSize.Y
+	f.BackgroundTransparency = 1
+	f.Visible = (i == 1)
+	f.Parent = panel
 
-makeDivider(16)
-local nameBox = makeTextBox("model/part name (*=contains)", 17, "")
-local colorBox = makeTextBox("color: red / 255,0,0 / #ff0000", 18, "")
-local customRow = makeRow(19)
-local addEspBtn = makeRowButton(customRow, "Add ESP")
-local clearEspBtn = makeRowButton(customRow, "Clear [" .. KEYS.clearEsp.Name .. "]")
+	local fl = Instance.new("UIListLayout")
+	fl.Padding = UDim.new(0, 4)
+	fl.SortOrder = Enum.SortOrder.LayoutOrder
+	fl.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	fl.Parent = f
 
-makeDivider(20)
-local radarBtn = makeButton("", 21)
+	tabFrames[i] = f
+end
+
+local T = tabFrames
+
+-- PATH tab
+exitKind.selector = makeSelector(T[1], "[" .. exitKind.selectKey .. "] Exit: All", 1)
+UI.tpExit = makeButton(T[1], "TP to Exit [" .. KEYS.exitTp.Name .. "]", 2)
+exitKind.moveBtn = makeButton(T[1], "Move to Exit [" .. exitKind.moveKey .. "]", 3)
+exitKind.pathBtn = makeButton(T[1], "Create Path [" .. exitKind.pathKey .. "]", 4)
+makeDivider(T[1], 5)
+buttonKind.selector = makeSelector(T[1], "[" .. buttonKind.selectKey .. "] Button: All", 6)
+UI.tpButton = makeButton(T[1], "TP to Button [" .. KEYS.buttonTp.Name .. "]", 7)
+buttonKind.moveBtn = makeButton(T[1], "Move to Button [" .. buttonKind.moveKey .. "]", 8)
+buttonKind.pathBtn = makeButton(T[1], "Create Path [" .. buttonKind.pathKey .. "]", 9)
+
+-- AUTO tab
+UI.boss = makeButton(T[2], "", 1)
+UI.boss.Size = UDim2.new(1, 0, 0, 34)
+UI.bossMode = makeButton(T[2], "", 2)
+UI.bossDist = makeTextBox(T[2], "studs from boss", 3, tostring(BOSS_DIST_DEFAULT))
+makeDivider(T[2], 4)
+UI.avoid = makeButton(T[2], "", 5)
+UI.avoidRadius = makeTextBox(T[2], "avoid radius (studs)", 6, tostring(AVOID_RADIUS_DEFAULT))
+
+-- VIS tab
+do
+	local espRow = makeRow(T[3], 1)
+	UI.espExit = makeRowButton(espRow, "", 2)
+	UI.espButton = makeRowButton(espRow, "", 2)
+	UI.fullbright = makeButton(T[3], "", 2)
+	UI.noFog = makeButton(T[3], "", 3)
+	UI.xray = makeButton(T[3], "", 4)
+	makeDivider(T[3], 5)
+	UI.nameBox = makeTextBox(T[3], "model/part name (*=contains)", 6, "")
+	UI.colorBox = makeTextBox(T[3], "color: red / 255,0,0 / #ff0000", 7, "")
+	local customRow = makeRow(T[3], 8)
+	UI.addEsp = makeRowButton(customRow, "Add ESP", 2)
+	UI.clearEsp = makeRowButton(customRow, "Clear [" .. KEYS.clearEsp.Name .. "]", 2)
+end
+
+-- MOVE tab
+UI.noclip = makeButton(T[4], "", 1)
+UI.infJump = makeButton(T[4], "", 2)
+UI.antiLava = makeButton(T[4], "", 3)
+
+-- INFO tab
+UI.radar = makeButton(T[5], "", 1)
+UI.notify = makeButton(T[5], "Notify counts [" .. KEYS.notify.Name .. "]", 2)
+UI.autoNotify = makeButton(T[5], "", 3)
 
 local statusLabel = Instance.new("TextLabel")
 statusLabel.LayoutOrder = 40
@@ -765,8 +1026,8 @@ hint.TextSize = 9
 hint.TextColor3 = Color3.fromRGB(100, 100, 100)
 hint.TextWrapped = true
 hint.Text = string.format(
-	"[%s] noclip  [%s] autoboss  [%s] radar\n[%s] clear custom ESP  [%s] hide panel",
-	KEYS.noclip.Name, KEYS.autoBoss.Name, KEYS.radar.Name, KEYS.clearEsp.Name, KEYS.togglePanel.Name
+	"[%s] / [%s] switch tab\n[%s] hide panel",
+	KEYS.prevTab.Name, KEYS.nextTab.Name, KEYS.togglePanel.Name
 )
 hint.Parent = panel
 
@@ -775,6 +1036,61 @@ local function setStatus(text)
 	statusLabel.Visible = text ~= ""
 end
 
+---------------------------------------------------------------------
+-- NOTIFICATIONS (toasts, top center)
+---------------------------------------------------------------------
+local notifHolder = Instance.new("Frame")
+notifHolder.Size = UDim2.fromOffset(260, 0)
+notifHolder.AutomaticSize = Enum.AutomaticSize.Y
+notifHolder.Position = UDim2.new(0.5, -130, 0, 12)
+notifHolder.BackgroundTransparency = 1
+notifHolder.Parent = gui
+
+local notifLayout = Instance.new("UIListLayout")
+notifLayout.Padding = UDim.new(0, 4)
+notifLayout.SortOrder = Enum.SortOrder.LayoutOrder
+notifLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+notifLayout.Parent = notifHolder
+
+local notifCounter = 0
+local function notify(text, color)
+	notifCounter += 1
+	local toast = Instance.new("TextLabel")
+	toast.LayoutOrder = notifCounter
+	toast.Size = UDim2.new(1, 0, 0, 0)
+	toast.AutomaticSize = Enum.AutomaticSize.Y
+	toast.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+	toast.BackgroundTransparency = 0.1
+	toast.BorderSizePixel = 0
+	toast.Font = Enum.Font.GothamMedium
+	toast.TextSize = 12
+	toast.TextWrapped = true
+	toast.TextColor3 = color or Color3.fromRGB(235, 235, 235)
+	toast.Text = text
+	toast.Parent = notifHolder
+
+	local tc = Instance.new("UICorner")
+	tc.CornerRadius = UDim.new(0, 6)
+	tc.Parent = toast
+
+	local tp = Instance.new("UIPadding")
+	tp.PaddingTop = UDim.new(0, 5)
+	tp.PaddingBottom = UDim.new(0, 5)
+	tp.PaddingLeft = UDim.new(0, 8)
+	tp.PaddingRight = UDim.new(0, 8)
+	tp.Parent = toast
+
+	task.delay(3.5, function()
+		local tw = TweenService:Create(toast, TweenInfo.new(0.4), { TextTransparency = 1, BackgroundTransparency = 1 })
+		tw:Play()
+		tw.Completed:Wait()
+		toast:Destroy()
+	end)
+end
+
+---------------------------------------------------------------------
+-- SELECTION / MOVE BUTTON HELPERS
+---------------------------------------------------------------------
 local function setMoveIdle(kind)
 	kind.moveBtn.Text = "Move to " .. kind.label .. " [" .. kind.moveKey .. "]"
 	kind.moveBtn.BackgroundColor3 = COLOR_IDLE
@@ -783,6 +1099,19 @@ end
 local function setMoveActive(kind)
 	kind.moveBtn.Text = "Stop [" .. kind.moveKey .. "]"
 	kind.moveBtn.BackgroundColor3 = Color3.fromRGB(110, 40, 40)
+end
+
+local activeKind = nil
+
+local function stopWalking()
+	walkId = walkId + 1
+	activeKind = nil
+	setMoveIdle(exitKind)
+	setMoveIdle(buttonKind)
+	local root, humanoid = getCharacter()
+	if root and humanoid then
+		humanoid:MoveTo(root.Position)
+	end
 end
 
 local function refreshSelector(kind)
@@ -835,99 +1164,26 @@ local function cycleSelection(kind)
 	refreshSelector(kind)
 end
 
-local dragging = false
-local dragStart = nil
-local startPos = nil
-
-header.InputBegan:Connect(function(input)
-	if input.UserInputType == Enum.UserInputType.MouseButton1
-		or input.UserInputType == Enum.UserInputType.Touch then
-		dragging = true
-		dragStart = input.Position
-		startPos = panel.Position
-		input.Changed:Connect(function()
-			if input.UserInputState == Enum.UserInputState.End then
-				dragging = false
-			end
-		end)
-	end
-end)
-
-UserInputService.InputChanged:Connect(function(input)
-	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-		or input.UserInputType == Enum.UserInputType.Touch) then
-		local delta = input.Position - dragStart
-		panel.Position = UDim2.new(
-			startPos.X.Scale, startPos.X.Offset + delta.X,
-			startPos.Y.Scale, startPos.Y.Offset + delta.Y
-		)
-	end
-end)
-
----------------------------------------------------------------------
--- HELPERS FOR NEW FEATURES
----------------------------------------------------------------------
-local function normName(s)
-	return (s:lower():gsub("[%s_%-%.]", ""))
-end
-
-local function isPlayerCharacterPart(obj)
-	local p = obj
-	while p and p ~= workspace do
-		if p:IsA("Model") and Players:GetPlayerFromCharacter(p) then
-			return true
+-- selected target of that kind, otherwise the nearest one
+local function pickTarget(kind, root)
+	local list = kind.getTargets()
+	if #list == 0 then return nil end
+	if kind.selected then
+		for i, t in ipairs(list) do
+			if t == kind.selected then return t, i end
 		end
-		p = p.Parent
 	end
-	return false
+	local best, bestI, bestD = nil, nil, nil
+	for i, t in ipairs(list) do
+		local cf = getBox(t)
+		local d = (cf.Position - root.Position).Magnitude
+		if not bestD or d < bestD then
+			best, bestI, bestD = t, i, d
+		end
+	end
+	return best, bestI
 end
 
-local function paintToggle(btn, text, on)
-	btn.Text = text .. ": " .. (on and "ON" or "OFF")
-	btn.BackgroundColor3 = on and COLOR_ON or COLOR_IDLE
-end
-
-local NAMED_COLORS = {
-	red = Color3.fromRGB(255, 0, 0), green = Color3.fromRGB(0, 255, 0),
-	blue = Color3.fromRGB(0, 120, 255), yellow = Color3.fromRGB(255, 255, 0),
-	orange = Color3.fromRGB(255, 140, 0), purple = Color3.fromRGB(170, 0, 255),
-	pink = Color3.fromRGB(255, 105, 180), white = Color3.fromRGB(255, 255, 255),
-	cyan = Color3.fromRGB(0, 255, 255), magenta = Color3.fromRGB(255, 0, 255),
-	black = Color3.fromRGB(0, 0, 0), lime = Color3.fromRGB(150, 255, 0),
-}
-
--- accepts: red | 255,0,0 | #ff0000 | ff0000   (empty = yellow)
-local function parseColor(text)
-	local s = (text or ""):lower():gsub("%s", "")
-	if s == "" then return Color3.fromRGB(255, 255, 0) end
-	if NAMED_COLORS[s] then return NAMED_COLORS[s] end
-	local r, g, b = s:match("^(%d+),(%d+),(%d+)$")
-	if r then
-		return Color3.fromRGB(
-			math.clamp(tonumber(r), 0, 255),
-			math.clamp(tonumber(g), 0, 255),
-			math.clamp(tonumber(b), 0, 255)
-		)
-	end
-	local hex = s:match("^#?(%x%x%x%x%x%x)$")
-	if hex then
-		return Color3.fromRGB(
-			tonumber(hex:sub(1, 2), 16),
-			tonumber(hex:sub(3, 4), 16),
-			tonumber(hex:sub(5, 6), 16)
-		)
-	end
-	return nil
-end
-
-local noclipOn = false
-local autoBossOn = false
-local bossUp = BOSS_UP_DEFAULT
-local radarOn = false
-
----------------------------------------------------------------------
--- NOCLIP
----------------------------------------------------------------------
 local function restoreCollision()
 	local char = player.Character
 	if not char then return end
@@ -939,903 +1195,1304 @@ local function restoreCollision()
 	end
 end
 
-local function setNoclip(on)
-	noclipOn = on
-	paintToggle(noclipBtn, "Noclip [" .. KEYS.noclip.Name .. "]", on)
-	if not on and not autoBossOn then
-		restoreCollision()
-	end
-	setStatus(on and "Noclip on" or "Noclip off")
-end
+do -- draggable panel
+	local dragging = false
+	local dragStart = nil
+	local startPos = nil
 
-RunService.Stepped:Connect(function()
-	if not (noclipOn or autoBossOn) then return end
-	local char = player.Character
-	if not char then return end
-	for _, p in ipairs(char:GetDescendants()) do
-		if p:IsA("BasePart") and p.CanCollide then
-			p.CanCollide = false
-		end
-	end
-end)
-
----------------------------------------------------------------------
--- AUTOBOSS (UNTESTED) - hovers above the "Smiling Winner" model
--- height = top of the boss + the "up studs" value from the panel
--- noclip is forced on while autoboss is on
----------------------------------------------------------------------
-local bossInst = nil
-
-local function findBoss()
-	for _, obj in ipairs(workspace:GetDescendants()) do
-		if (obj:IsA("Model") or obj:IsA("BasePart"))
-			and normName(obj.Name):find(BOSS_NAME, 1, true)
-			and not isPlayerCharacterPart(obj) then
-			local top = obj
-			while top.Parent and top.Parent ~= workspace
-				and normName(top.Parent.Name):find(BOSS_NAME, 1, true) do
-				top = top.Parent
-			end
-			return top
-		end
-	end
-	return nil
-end
-
-local function setAutoBoss(on)
-	autoBossOn = on
-	bossInst = nil
-	paintToggle(bossBtn, "AutoBoss [" .. KEYS.autoBoss.Name .. "] (untested)", on)
-	if not on and not noclipOn then
-		restoreCollision()
-	end
-	setStatus(on and "AutoBoss on (untested)" or "AutoBoss off")
-end
-
-task.spawn(function()
-	while true do
-		task.wait(0.5)
-		if autoBossOn and not (bossInst and bossInst.Parent) then
-			bossInst = findBoss()
-		end
-	end
-end)
-
-local bossMsgShown = false
-RunService.Heartbeat:Connect(function()
-	if not autoBossOn then return end
-	local root = getCharacter()
-	if not root then return end
-
-	if not (bossInst and bossInst.Parent) then
-		if not bossMsgShown then
-			bossMsgShown = true
-			setStatus("AutoBoss: waiting for boss...")
-		end
-		return
-	end
-	if bossMsgShown then
-		bossMsgShown = false
-		setStatus("AutoBoss: above boss")
-	end
-
-	local cf, size = getBox(bossInst)
-	local pos = Vector3.new(cf.Position.X, cf.Position.Y + size.Y / 2 + bossUp, cf.Position.Z)
-	root.CFrame = CFrame.new(pos) * (root.CFrame - root.CFrame.Position)
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.AssemblyAngularVelocity = Vector3.zero
-end)
-
----------------------------------------------------------------------
--- CUSTOM ESP (type a model/part name + color)
--- name matches exactly (ignores case/spaces/_), start with * to match
--- anything CONTAINING the text, e.g. *wall
----------------------------------------------------------------------
-local customESP = {}
-local customHlCount = 0
-
-local function customKeyMatch(entry, obj)
-	local n = normName(obj.Name)
-	if entry.contains then
-		return n:find(entry.key, 1, true) ~= nil
-	end
-	return n == entry.key
-end
-
-local function adornCustom(entry, obj)
-	if entry.adorns[obj] then return end
-
-	local char = player.Character
-	if char and (obj == char or obj:IsDescendantOf(char)) then return end
-	if obj:IsDescendantOf(exitFolder) or obj:IsDescendantOf(buttonFolder) then return end
-
-	local p = obj.Parent
-	while p and p ~= workspace do
-		if entry.adorns[p] then return end
-		p = p.Parent
-	end
-
-	local a
-	if customHlCount < 25 then -- Roblox only renders ~31 Highlights at once
-		a = Instance.new("Highlight")
-		a.FillColor = entry.color
-		a.OutlineColor = entry.color
-		a.FillTransparency = 0.5
-		a.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-		customHlCount += 1
-		a.Destroying:Connect(function()
-			customHlCount -= 1
-		end)
-	else
-		a = Instance.new("SelectionBox")
-		a.Color3 = entry.color
-		a.SurfaceColor3 = entry.color
-		a.SurfaceTransparency = 0.6
-		a.LineThickness = 0.05
-		a.Adornee = obj
-	end
-	a.Name = "CustomESP"
-	a.Parent = obj
-	entry.adorns[obj] = a
-end
-
-local function removeCustom(key)
-	local entry = customESP[key]
-	if not entry then return end
-	for _, a in pairs(entry.adorns) do
-		a:Destroy()
-	end
-	customESP[key] = nil
-end
-
-local function addCustomESP(raw, colorText)
-	raw = (raw or ""):match("^%s*(.-)%s*$")
-	local contains = false
-	if raw:sub(1, 1) == "*" then
-		contains = true
-		raw = raw:sub(2)
-	end
-
-	local key = normName(raw)
-	if key == "" then return false, "Type a name first" end
-	local color = parseColor(colorText)
-	if not color then return false, "Bad color (use red / 255,0,0 / #ff0000)" end
-
-	if customESP[key] then
-		removeCustom(key)
-	end
-
-	local entry = { key = key, raw = raw, color = color, contains = contains, adorns = {} }
-	customESP[key] = entry
-
-	for _, obj in ipairs(workspace:GetDescendants()) do
-		if (obj:IsA("Model") or obj:IsA("BasePart")) and customKeyMatch(entry, obj) then
-			adornCustom(entry, obj)
-		end
-	end
-
-	local n = 0
-	for _ in pairs(entry.adorns) do
-		n += 1
-	end
-	return true, "ESP '" .. raw .. "': " .. n .. " found"
-end
-
-local function clearCustomESP()
-	for key in pairs(customESP) do
-		removeCustom(key)
-	end
-	setStatus("Custom ESP cleared")
-end
-
-workspace.DescendantAdded:Connect(function(obj)
-	if next(customESP) == nil then return end
-	if not (obj:IsA("Model") or obj:IsA("BasePart")) then return end
-	for _, entry in pairs(customESP) do
-		if customKeyMatch(entry, obj) then
-			task.defer(adornCustom, entry, obj)
-		end
-	end
-end)
-
----------------------------------------------------------------------
--- RADAR (top-down map, OFF by default so joining doesn't lag)
---  * CanCollide=false parts are ignored
---  * floor = collidable parts whose top is near your feet
---  * ceiling = parts starting above head height -> detected, NOT drawn
---  * walls = everything else collidable (doors/gates drawn orange)
---  * paths use the SAME logic as the normal pathmaker (doors/gates
---    passable, ends NEAR the exit/button with a clear line to its centre)
---  * exit = green cube, button = red cylinder, smilers = neon red balls
---  * only "smiler" counts as a smiler (not the boss, not smile/smiling)
----------------------------------------------------------------------
-local viewport = Instance.new("ViewportFrame")
-viewport.Name = "Radar"
-viewport.Size = UDim2.fromOffset(MAP_SIZE, MAP_SIZE)
-viewport.Position = UDim2.new(1, -MAP_SIZE - 12, 0, 12)
-viewport.BackgroundColor3 = Color3.fromRGB(8, 8, 12)
-viewport.BorderSizePixel = 0
-viewport.Ambient = Color3.new(1, 1, 1)
-viewport.LightColor = Color3.new(0, 0, 0)
-viewport.Visible = false
-viewport.Parent = gui
-
-local viewportStroke = Instance.new("UIStroke")
-viewportStroke.Color = Color3.fromRGB(70, 70, 70)
-viewportStroke.Thickness = 1
-viewportStroke.Parent = viewport
-
-local mapCam = Instance.new("Camera")
-mapCam.FieldOfView = 25
-mapCam.Parent = viewport
-viewport.CurrentCamera = mapCam
-
-local staticModel = Instance.new("Model")
-staticModel.Name = "Static"
-staticModel.Parent = viewport
-
-local dynModel = Instance.new("Model")
-dynModel.Name = "Dynamic"
-dynModel.Parent = viewport
-
-local legend = Instance.new("TextLabel")
-legend.Size = UDim2.new(1, -8, 0, 12)
-legend.Position = UDim2.new(0, 4, 1, -14)
-legend.BackgroundTransparency = 1
-legend.Font = Enum.Font.Gotham
-legend.TextSize = 9
-legend.TextXAlignment = Enum.TextXAlignment.Left
-legend.TextColor3 = Color3.fromRGB(150, 150, 150)
-legend.Text = ""
-legend.Parent = viewport
-
-local mapInfo = nil
-local mapSig = nil
-local mapZoom = 1
-local radarData = { exits = {}, buttons = {}, entities = {} }
-local radarPaths = {}
-local lastFloorY = nil
-local lastRefresh, lastPathTime = 0, 0
-local refreshing, pathBusy = false, false
-
-local function floorUnder(root)
-	local params = RaycastParams.new()
-	params.FilterType = Enum.RaycastFilterType.Exclude
-	params.FilterDescendantsInstances = { player.Character, exitFolder, buttonFolder }
-	params.RespectCanCollide = true
-	local hit = workspace:Raycast(root.Position, Vector3.new(0, -40, 0), params)
-	if hit then
-		lastFloorY = hit.Position.Y
-	elseif not lastFloorY then
-		lastFloorY = root.Position.Y - 3
-	end
-	return lastFloorY
-end
-
--- only real smilers ("smiler" in the name). The boss is never counted.
-local function findEntities()
-	local list = {}
-	local matched = {}
-	for _, obj in ipairs(workspace:GetDescendants()) do
-		if obj:IsA("Model") or obj:IsA("BasePart") then
-			local n = normName(obj.Name)
-			if n:find(ENTITY_NAME, 1, true)
-				and not n:find(BOSS_NAME, 1, true)
-				and not isPlayerCharacterPart(obj) then
-				local nested = false
-				local p = obj.Parent
-				while p and p ~= workspace do
-					if matched[p] then
-						nested = true
-						break
-					end
-					p = p.Parent
+	header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = panel.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
 				end
-				if not nested then
-					matched[obj] = true
-					table.insert(list, obj)
-				end
-			end
+			end)
 		end
-	end
-	return list
-end
+	end)
 
-local function entityPos(obj)
-	if obj:IsA("BasePart") then
-		return obj.Position
-	end
-	return obj:GetPivot().Position
-end
-
--- parts of exits / buttons / smilers / the boss are not drawn as map walls
-local function belongsToTarget(p)
-	local cur = p
-	while cur and cur ~= workspace do
-		if cur:IsA("Model") or cur:IsA("BasePart") then
-			local ln = cur.Name:lower()
-			local nn = normName(cur.Name)
-			if ln == "exit" or ln:find("button", 1, true)
-				or nn:find(ENTITY_NAME, 1, true) or nn:find(BOSS_NAME, 1, true) then
-				return true
-			end
-		end
-		cur = cur.Parent
-	end
-	return false
-end
-
-local function addBlock(cf, size, upright, color, transparency, y, h)
-	local part = Instance.new("Part")
-	part.Anchored = true
-	part.CanCollide = false
-	part.CanQuery = false
-	part.CanTouch = false
-	part.CastShadow = false
-	part.Material = Enum.Material.SmoothPlastic
-	part.Color = color
-	part.Transparency = transparency
-	if upright then
-		part.Size = Vector3.new(size.X, h, size.Z)
-		part.CFrame = CFrame.new(cf.X, y, cf.Z) * (cf - cf.Position)
-	else
-		part.Size = size
-		part.CFrame = cf
-	end
-	part.Parent = staticModel
-end
-
-local FLOOR_COLOR = Color3.fromRGB(34, 36, 48)
-local WALL_COLOR = Color3.fromRGB(200, 205, 220)
-local DOOR_COLOR = Color3.fromRGB(230, 150, 60)
-local CEIL_COLOR = Color3.fromRGB(120, 160, 255)
-
-local function buildMap(root, floorY)
-	staticModel:ClearAllChildren()
-
-	local minX, maxX = root.Position.X, root.Position.X
-	local minZ, maxZ = root.Position.Z, root.Position.Z
-	local function include(obj)
-		local cf = getBox(obj)
-		minX = math.min(minX, cf.X)
-		maxX = math.max(maxX, cf.X)
-		minZ = math.min(minZ, cf.Z)
-		maxZ = math.max(maxZ, cf.Z)
-	end
-	for _, e in ipairs(radarData.exits) do include(e) end
-	for _, b in ipairs(radarData.buttons) do include(b) end
-
-	minX -= MAP_PAD
-	maxX += MAP_PAD
-	minZ -= MAP_PAD
-	maxZ += MAP_PAD
-	local span = math.max(maxX - minX, maxZ - minZ, 60)
-	local cx, cz = (minX + maxX) / 2, (minZ + maxZ) / 2
-	local half = span / 2
-
-	local drawn, ceilings = 0, 0
-	local descendants = workspace:GetDescendants()
-
-	for i, p in ipairs(descendants) do
-		if i % 2500 == 0 then
-			task.wait()
-			if not radarOn then return end
-		end
-		if drawn >= MAX_MAP_PARTS then break end
-
-		if p:IsA("BasePart") and not p:IsA("Terrain") and p.CanCollide and p.Parent then
-			local cf, size = p.CFrame, p.Size
-			local px, py, pz, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
-			local ex = (math.abs(r00) * size.X + math.abs(r01) * size.Y + math.abs(r02) * size.Z) / 2
-			local ey = (math.abs(r10) * size.X + math.abs(r11) * size.Y + math.abs(r12) * size.Z) / 2
-			local ez = (math.abs(r20) * size.X + math.abs(r21) * size.Y + math.abs(r22) * size.Z) / 2
-
-			if math.abs(px - cx) <= half + ex and math.abs(pz - cz) <= half + ez
-				and ex * 2 <= MAX_MAP_PART and ez * 2 <= MAX_MAP_PART
-				and not isPlayerCharacterPart(p) and not belongsToTarget(p) then
-
-				local minY, maxY = py - ey, py + ey
-				local upright = math.abs(cf.UpVector.Y) > 0.99
-
-				if minY >= floorY + CEILING_HEIGHT then
-					-- CEILING: detected, ignored, invisible
-					ceilings += 1
-					if SHOW_CEILING then
-						addBlock(cf, size, upright, CEIL_COLOR, 0.85, floorY + 2.4, 0.1)
-						drawn += 1
-					end
-				elseif maxY <= floorY + STEP_HEIGHT then
-					-- FLOOR
-					if maxY >= floorY - FLOOR_TOLERANCE then
-						addBlock(cf, size, upright, FLOOR_COLOR, 0, floorY - 0.1, 0.2)
-						drawn += 1
-					end
-				elseif isDoorOrGate(p) then
-					addBlock(cf, size, upright, DOOR_COLOR, 0.4, floorY + 0.6, 1.2)
-					drawn += 1
-				else
-					addBlock(cf, size, upright, WALL_COLOR, 0, floorY + 1, 2)
-					drawn += 1
-				end
-			end
-		end
-	end
-
-	if not radarOn then
-		staticModel:ClearAllChildren()
-		return
-	end
-
-	mapInfo = { cx = cx, cz = cz, span = span, floorY = floorY, ceilings = ceilings, drawn = drawn }
-	legend.Text = string.format("floor Y %.0f | ceilings hidden: %d | scroll = zoom", floorY, ceilings)
-end
-
-local function radarRefresh()
-	local root = getCharacter()
-	if not root then return end
-
-	radarData.exits = getExits()
-	radarData.buttons = getButtons()
-	radarData.entities = findEntities()
-	local fy = floorUnder(root)
-
-	local firstExit = "-"
-	local e1 = radarData.exits[1]
-	if e1 then
-		local cf1 = getBox(e1)
-		firstExit = math.floor(cf1.X) .. "," .. math.floor(cf1.Z)
-	end
-	local sig = string.format("%d|%d|%d|%s", math.floor(fy + 0.5), #radarData.exits, #radarData.buttons, firstExit)
-
-	local outside = mapInfo ~= nil and (
-		math.abs(root.Position.X - mapInfo.cx) > mapInfo.span / 2
-		or math.abs(root.Position.Z - mapInfo.cz) > mapInfo.span / 2
-	)
-
-	if sig ~= mapSig or outside then
-		mapSig = sig
-		buildMap(root, fy)
-	end
-end
-
-local function pickTarget(kind, root)
-	local list = kind.getTargets()
-	if #list == 0 then return nil end
-	if kind.selected then
-		for _, t in ipairs(list) do
-			if t == kind.selected then return t end
-		end
-	end
-	local best, bestD = nil, nil
-	for _, t in ipairs(list) do
-		local cf = getBox(t)
-		local d = (cf.Position - root.Position).Magnitude
-		if not bestD or d < bestD then
-			best, bestD = t, d
-		end
-	end
-	return best
-end
-
-local function refreshRadarPaths()
-	for _, kind in ipairs({ exitKind, buttonKind }) do
-		local root = getCharacter()
-		local target = root and pickTarget(kind, root)
-		local line = nil
-		if target then
-			local wps = findPathToTarget(root.Position, target)
-			if wps then
-				line = { root.Position }
-				for _, wp in ipairs(wps) do
-					table.insert(line, wp.Position)
-				end
-			end
-		end
-		radarPaths[kind.label] = line
-	end
-end
-
-local function mkMark(shape, color, size, cf)
-	local p = Instance.new("Part")
-	p.Anchored = true
-	p.CanCollide = false
-	p.CanQuery = false
-	p.CanTouch = false
-	p.CastShadow = false
-	p.Material = Enum.Material.Neon
-	p.Shape = shape
-	p.Color = color
-	p.Size = size
-	p.CFrame = cf
-	p.Parent = dynModel
-end
-
-local function updateDynamic(root)
-	dynModel:ClearAllChildren()
-	if not mapInfo then return end
-
-	local y = mapInfo.floorY
-	local m = math.max(4, mapInfo.span / 45)
-	local w = math.max(1.2, mapInfo.span / 160)
-
-	-- paths
-	for label, line in pairs(radarPaths) do
-		if line then
-			local color = (label == "Exit") and Color3.fromRGB(60, 255, 120) or Color3.fromRGB(255, 110, 110)
-			for i = 1, #line - 1 do
-				local a = Vector3.new(line[i].X, y + 2.5, line[i].Z)
-				local b = Vector3.new(line[i + 1].X, y + 2.5, line[i + 1].Z)
-				local len = (b - a).Magnitude
-				if len > 0.05 then
-					mkMark(Enum.PartType.Block, color, Vector3.new(w, w, len), CFrame.lookAt(a, b) * CFrame.new(0, 0, -len / 2))
-				end
-			end
-		end
-	end
-
-	-- exits = green cubes
-	for _, e in ipairs(radarData.exits) do
-		if e.Parent then
-			local cf = getBox(e)
-			mkMark(Enum.PartType.Block, Color3.fromRGB(0, 255, 60), Vector3.new(m, m, m), CFrame.new(cf.X, y + 3, cf.Z))
-		end
-	end
-
-	-- buttons = red cylinders (cylinder axis is X, so rotate it upright)
-	for _, b in ipairs(radarData.buttons) do
-		if b.Parent then
-			local cf = getBox(b)
-			mkMark(
-				Enum.PartType.Cylinder,
-				Color3.fromRGB(255, 40, 40),
-				Vector3.new(m * 0.6, m, m),
-				CFrame.new(cf.X, y + 3, cf.Z) * CFrame.Angles(0, 0, math.pi / 2)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			panel.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + delta.X,
+				startPos.Y.Scale, startPos.Y.Offset + delta.Y
 			)
 		end
-	end
-
-	-- smilers = neon red balls (the boss is not shown here)
-	for _, e in ipairs(radarData.entities) do
-		if e.Parent then
-			local pos = entityPos(e)
-			local size = m * 0.9
-			mkMark(Enum.PartType.Ball, Color3.fromRGB(255, 0, 0), Vector3.new(size, size, size), CFrame.new(pos.X, y + 3.5, pos.Z))
-		end
-	end
-
-	-- you
-	mkMark(Enum.PartType.Ball, Color3.fromRGB(0, 200, 255), Vector3.new(m * 0.8, m * 0.8, m * 0.8), CFrame.new(root.Position.X, y + 4, root.Position.Z))
+	end)
 end
-
-local function updateMapCamera(root)
-	if not mapInfo then return end
-	local focus = Vector3.new(mapInfo.cx, mapInfo.floorY, mapInfo.cz)
-	local view = mapInfo.span
-	if mapZoom > 1.01 then
-		view = mapInfo.span / mapZoom
-		focus = Vector3.new(root.Position.X, mapInfo.floorY, root.Position.Z)
-	end
-	local dist = (view / 2) / math.tan(math.rad(mapCam.FieldOfView / 2))
-	mapCam.CFrame = CFrame.lookAt(focus + Vector3.new(0, dist, 0), focus, Vector3.new(0, 0, -1))
-end
-
-local function radarStep()
-	local root = getCharacter()
-	if not root then return end
-	local now = os.clock()
-
-	if now - lastRefresh > 1.5 and not refreshing then
-		lastRefresh = now
-		refreshing = true
-		task.spawn(function()
-			local ok, err = pcall(radarRefresh)
-			if not ok then warn("[Radar] " .. tostring(err)) end
-			refreshing = false
-		end)
-	end
-
-	if now - lastPathTime > 2.5 and not pathBusy and mapInfo then
-		lastPathTime = now
-		pathBusy = true
-		task.spawn(function()
-			local ok, err = pcall(refreshRadarPaths)
-			if not ok then warn("[Radar paths] " .. tostring(err)) end
-			pathBusy = false
-		end)
-	end
-
-	updateDynamic(root)
-	updateMapCamera(root)
-end
-
-local function setRadar(on)
-	radarOn = on
-	paintToggle(radarBtn, "Radar [" .. KEYS.radar.Name .. "]", on)
-	viewport.Visible = on
-	mapSig, mapInfo = nil, nil
-	if on then
-		lastRefresh, lastPathTime = 0, 0
-		setStatus("Radar on (scroll = zoom)")
-	else
-		staticModel:ClearAllChildren()
-		dynModel:ClearAllChildren()
-		radarPaths = {}
-		legend.Text = ""
-		setStatus("Radar off")
-	end
-end
-
-task.spawn(function()
-	while true do
-		task.wait(0.15)
-		if radarOn then
-			local ok, err = pcall(radarStep)
-			if not ok then warn("[Radar] " .. tostring(err)) end
-		end
-	end
-end)
-
-viewport.MouseWheelForward:Connect(function()
-	mapZoom = math.min(8, mapZoom * 1.25)
-end)
-viewport.MouseWheelBackward:Connect(function()
-	mapZoom = math.max(1, mapZoom / 1.25)
-end)
 
 ---------------------------------------------------------------------
--- NEW CONTROLS WIRING
+-- FEATURE: NOCLIP
 ---------------------------------------------------------------------
-local function refreshEspButtons()
-	paintToggle(espExitBtn, "ESP Exit", espOn.ExitESP)
-	paintToggle(espButtonBtn, "ESP Btn", espOn.ButtonESP)
-end
-
-bossBtn.TextWrapped = true
-bossBtn.Size = UDim2.new(1, 0, 0, 34)
-
-paintToggle(noclipBtn, "Noclip [" .. KEYS.noclip.Name .. "]", false)
-paintToggle(bossBtn, "AutoBoss [" .. KEYS.autoBoss.Name .. "] (untested)", false)
-paintToggle(radarBtn, "Radar [" .. KEYS.radar.Name .. "]", false)
-refreshEspButtons()
-
-noclipBtn.MouseButton1Click:Connect(function()
-	setNoclip(not noclipOn)
-end)
-
-bossBtn.MouseButton1Click:Connect(function()
-	setAutoBoss(not autoBossOn)
-end)
-
-radarBtn.MouseButton1Click:Connect(function()
-	setRadar(not radarOn)
-end)
-
-espExitBtn.MouseButton1Click:Connect(function()
-	setEspEnabled("ExitESP", not espOn.ExitESP)
-	refreshEspButtons()
-end)
-
-espButtonBtn.MouseButton1Click:Connect(function()
-	setEspEnabled("ButtonESP", not espOn.ButtonESP)
-	refreshEspButtons()
-end)
-
-addEspBtn.MouseButton1Click:Connect(function()
-	local _, msg = addCustomESP(nameBox.Text, colorBox.Text)
-	setStatus(msg)
-end)
-
-clearEspBtn.MouseButton1Click:Connect(clearCustomESP)
-
-upBox.FocusLost:Connect(function()
-	local v = tonumber(upBox.Text)
-	if v then
-		bossUp = math.clamp(v, -100, 500)
+do
+	local function paint()
+		paintToggle(UI.noclip, "Noclip [" .. KEYS.noclip.Name .. "]", S.noclip)
 	end
-	upBox.Text = tostring(bossUp)
-end)
 
----------------------------------------------------------------------
--- NAME SUGGESTIONS (list next to the name box while typing)
--- shows parts/models whose names match what you typed
--- click an entry to fill the box. Empty box = no list.
----------------------------------------------------------------------
-local SUGGESTION_LIMIT = 8
-
-local suggestFrame = Instance.new("Frame")
-suggestFrame.Name = "Suggestions"
-suggestFrame.Size = UDim2.fromOffset(210, 0)
-suggestFrame.AutomaticSize = Enum.AutomaticSize.Y
-suggestFrame.Position = UDim2.new(1, 8, 0, 0) -- right next to the name box
-suggestFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
-suggestFrame.BackgroundTransparency = 0.1
-suggestFrame.BorderSizePixel = 0
-suggestFrame.Visible = false
-suggestFrame.ZIndex = 10
-suggestFrame.Parent = nameBox
-
-local suggestCorner = Instance.new("UICorner")
-suggestCorner.CornerRadius = UDim.new(0, 6)
-suggestCorner.Parent = suggestFrame
-
-local suggestStroke = Instance.new("UIStroke")
-suggestStroke.Color = Color3.fromRGB(70, 70, 70)
-suggestStroke.Transparency = 0.4
-suggestStroke.Parent = suggestFrame
-
-local suggestPadding = Instance.new("UIPadding")
-suggestPadding.PaddingTop = UDim.new(0, 3)
-suggestPadding.PaddingBottom = UDim.new(0, 3)
-suggestPadding.PaddingLeft = UDim.new(0, 3)
-suggestPadding.PaddingRight = UDim.new(0, 3)
-suggestPadding.Parent = suggestFrame
-
-local suggestLayout = Instance.new("UIListLayout")
-suggestLayout.Padding = UDim.new(0, 2)
-suggestLayout.SortOrder = Enum.SortOrder.LayoutOrder
-suggestLayout.Parent = suggestFrame
-
-local nameIndex = {}       -- [name] = { key = normalized, count = n, model = bool }
-local nameIndexTime = 0
-local indexing = false
-local suppressUntil = 0
-
-local function hideSuggestions()
-	suggestFrame.Visible = false
-end
-
-local function clearSuggestionRows()
-	for _, c in ipairs(suggestFrame:GetChildren()) do
-		if c:IsA("GuiObject") then
-			c:Destroy()
+	Act.noclip = function()
+		S.noclip = not S.noclip
+		paint()
+		if not S.noclip and not S.autoBoss then
+			restoreCollision()
 		end
-	end
-end
-
-local function addSuggestionRow(text, order, color, onPress)
-	local row = Instance.new("TextButton")
-	row.LayoutOrder = order
-	row.Size = UDim2.new(1, 0, 0, 20)
-	row.BackgroundColor3 = Color3.fromRGB(34, 34, 34)
-	row.BorderSizePixel = 0
-	row.AutoButtonColor = onPress ~= nil
-	row.Font = Enum.Font.Gotham
-	row.TextSize = 11
-	row.TextColor3 = color
-	row.TextXAlignment = Enum.TextXAlignment.Left
-	row.TextTruncate = Enum.TextTruncate.AtEnd
-	row.Text = " " .. text
-	row.ZIndex = 11
-	row.Parent = suggestFrame
-
-	local rc = Instance.new("UICorner")
-	rc.CornerRadius = UDim.new(0, 4)
-	rc.Parent = row
-
-	if onPress then
-		-- MouseButton1Down so it still works when the box loses focus
-		row.MouseButton1Down:Connect(onPress)
-	end
-end
-
-local function updateSuggestions()
-	clearSuggestionRows()
-
-	local q = normName((nameBox.Text:gsub("^%s*%*", "")))
-	if q == "" then
-		hideSuggestions()
-		return
+		setStatus(S.noclip and "Noclip on" or "Noclip off")
 	end
 
-	local results = {}
-	for name, e in pairs(nameIndex) do
-		local pos = e.key:find(q, 1, true)
-		if pos then
-			local score = (e.key == q and 1) or (pos == 1 and 2) or 3
-			table.insert(results, { name = name, e = e, score = score })
+	RunService.Stepped:Connect(function()
+		if not (S.noclip or S.autoBoss) then return end
+		local char = player.Character
+		if not char then return end
+		for _, p in ipairs(char:GetDescendants()) do
+			if p:IsA("BasePart") and p.CanCollide then
+				p.CanCollide = false
+			end
 		end
-	end
-
-	table.sort(results, function(a, b)
-		if a.score ~= b.score then return a.score < b.score end
-		if a.e.count ~= b.e.count then return a.e.count > b.e.count end
-		return a.name < b.name
 	end)
 
-	suggestFrame.Visible = true
+	paint()
+end
 
-	if #results == 0 then
-		if indexing and next(nameIndex) == nil then
-			addSuggestionRow("searching...", 1, Color3.fromRGB(140, 140, 140), nil)
+---------------------------------------------------------------------
+-- FEATURE: INFINITE JUMP
+---------------------------------------------------------------------
+do
+	local function paint()
+		paintToggle(UI.infJump, "Inf jump [" .. KEYS.infJump.Name .. "]", S.infJump)
+	end
+
+	Act.infJump = function()
+		S.infJump = not S.infJump
+		paint()
+		setStatus(S.infJump and "Infinite jump on" or "Infinite jump off")
+	end
+
+	UserInputService.JumpRequest:Connect(function()
+		if not S.infJump then return end
+		local _, hum = getCharacter()
+		if hum then
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+	end)
+
+	paint()
+end
+
+---------------------------------------------------------------------
+-- FEATURE: ANTILAVA (client side: damage parts get CanTouch=false)
+---------------------------------------------------------------------
+do
+	local disarmed = setmetatable({}, { __mode = "k" })
+
+	local function isHazard(obj)
+		if not obj:IsA("BasePart") then return false end
+		if isPlayerCharacterPart(obj) then return false end
+		local cur = obj
+		local hit = false
+		while cur and cur ~= workspace do
+			local n = normName(cur.Name)
+			if n == "exit" or n:find("button", 1, true) then
+				return false
+			end
+			for _, w in ipairs(HAZARD_WORDS) do
+				if n:find(w, 1, true) then
+					hit = true
+				end
+			end
+			cur = cur.Parent
+		end
+		return hit
+	end
+
+	local function disarm(obj)
+		if disarmed[obj] ~= nil then return end
+		if isHazard(obj) then
+			disarmed[obj] = obj.CanTouch
+			obj.CanTouch = false
+		end
+	end
+
+	local function paint()
+		paintToggle(UI.antiLava, "AntiLava [" .. KEYS.antiLava.Name .. "]", S.antiLava)
+	end
+
+	Act.antiLava = function()
+		S.antiLava = not S.antiLava
+		if S.antiLava then
+			for _, obj in ipairs(workspace:GetDescendants()) do
+				disarm(obj)
+			end
 		else
-			addSuggestionRow("no matches", 1, Color3.fromRGB(140, 140, 140), nil)
-		end
-		return
-	end
-
-	for i = 1, math.min(#results, SUGGESTION_LIMIT) do
-		local r = results[i]
-		local label = string.format("%s  (%s x%d)", r.name, r.e.model and "Model" or "Part", r.e.count)
-		addSuggestionRow(label, i, Color3.fromRGB(235, 235, 235), function()
-			suppressUntil = os.clock() + 0.15
-			nameBox.Text = r.name
-			hideSuggestions()
-		end)
-	end
-end
-
-local function rebuildNameIndex()
-	if indexing then return end
-	indexing = true
-
-	local idx = {}
-	local char = player.Character
-	for i, obj in ipairs(workspace:GetDescendants()) do
-		if i % 4000 == 0 then task.wait() end
-		if (obj:IsA("Model") or obj:IsA("BasePart")) and not obj:IsA("Terrain")
-			and not (char and (obj == char or obj:IsDescendantOf(char)))
-			and not obj:IsDescendantOf(exitFolder)
-			and not obj:IsDescendantOf(buttonFolder) then
-			local e = idx[obj.Name]
-			if not e then
-				e = { key = normName(obj.Name), count = 0, model = false }
-				idx[obj.Name] = e
-			end
-			e.count += 1
-			if obj:IsA("Model") then
-				e.model = true
+			for part, was in pairs(disarmed) do
+				if part.Parent then
+					part.CanTouch = was
+				end
+				disarmed[part] = nil
 			end
 		end
+		paint()
+		setStatus(S.antiLava and "AntiLava on (client side)" or "AntiLava off")
 	end
 
-	nameIndex = idx
-	nameIndexTime = os.clock()
-	indexing = false
-
-	if nameBox:IsFocused() then
-		updateSuggestions()
-	end
-end
-
-nameBox:GetPropertyChangedSignal("Text"):Connect(function()
-	if os.clock() < suppressUntil then return end
-	if os.clock() - nameIndexTime > 3 then
-		task.spawn(rebuildNameIndex)
-	end
-	updateSuggestions()
-end)
-
-nameBox.Focused:Connect(function()
-	if os.clock() - nameIndexTime > 3 then
-		task.spawn(rebuildNameIndex)
-	end
-	updateSuggestions()
-end)
-
-nameBox.FocusLost:Connect(function()
-	task.delay(0.25, function()
-		if not nameBox:IsFocused() then
-			hideSuggestions()
+	workspace.DescendantAdded:Connect(function(obj)
+		if S.antiLava then
+			task.defer(disarm, obj)
 		end
 	end)
-end)
+
+	RunService.Heartbeat:Connect(function()
+		if not S.antiLava then return end
+		local _, hum = getCharacter()
+		if hum and hum.Health > 0 and hum.Health < hum.MaxHealth then
+			hum.Health = hum.MaxHealth
+		end
+	end)
+
+	paint()
+end
 
 ---------------------------------------------------------------------
--- BUTTON + KEY LOGIC
+-- FEATURE: AUTOBOSS (UNTESTED) - Above / Below / Behind the boss
 ---------------------------------------------------------------------
-local activeKind = nil
+do
+	local bossInst = nil
+	local msgShown = false
 
-local function stopWalking()
-	walkId = walkId + 1
-	activeKind = nil
-	setMoveIdle(exitKind)
-	setMoveIdle(buttonKind)
-	local root, humanoid = getCharacter()
-	if root and humanoid then
-		humanoid:MoveTo(root.Position)
+	local function paint()
+		paintToggle(UI.boss, "AutoBoss [" .. KEYS.autoBoss.Name .. "] (untested)", S.autoBoss)
+		UI.bossMode.Text = "Mode [" .. KEYS.bossMode.Name .. "]: " .. BOSS_MODES[S.bossMode]
+	end
+
+	Act.autoBoss = function()
+		S.autoBoss = not S.autoBoss
+		bossInst = nil
+		paint()
+		if not S.autoBoss and not S.noclip then
+			restoreCollision()
+		end
+		setStatus(S.autoBoss and "AutoBoss on (untested)" or "AutoBoss off")
+	end
+
+	Act.bossMode = function()
+		S.bossMode = S.bossMode % #BOSS_MODES + 1
+		paint()
+		setStatus("AutoBoss mode: " .. BOSS_MODES[S.bossMode])
+	end
+
+	UI.bossDist.FocusLost:Connect(function()
+		local v = tonumber(UI.bossDist.Text)
+		if v then
+			S.bossDist = math.clamp(v, 0, 500)
+		end
+		UI.bossDist.Text = tostring(S.bossDist)
+	end)
+
+	task.spawn(function()
+		while true do
+			task.wait(0.5)
+			if S.autoBoss and not (bossInst and bossInst.Parent) then
+				bossInst = findBoss()
+			end
+		end
+	end)
+
+	RunService.Heartbeat:Connect(function()
+		if not S.autoBoss then return end
+		local root = getCharacter()
+		if not root then return end
+
+		if not (bossInst and bossInst.Parent) then
+			if not msgShown then
+				msgShown = true
+				setStatus("AutoBoss: waiting for boss...")
+			end
+			return
+		end
+		if msgShown then
+			msgShown = false
+			setStatus("AutoBoss: " .. BOSS_MODES[S.bossMode])
+		end
+
+		local cf, size = getBox(bossInst)
+		local c = cf.Position
+		local mode = BOSS_MODES[S.bossMode]
+		local newCF
+
+		if mode == "Above" then
+			local pos = Vector3.new(c.X, c.Y + size.Y / 2 + S.bossDist, c.Z)
+			newCF = CFrame.new(pos) * (root.CFrame - root.CFrame.Position)
+		elseif mode == "Below" then
+			local pos = Vector3.new(c.X, c.Y - size.Y / 2 - S.bossDist, c.Z)
+			newCF = CFrame.new(pos) * (root.CFrame - root.CFrame.Position)
+		else -- Behind (opposite of the way the boss faces)
+			local pivot = bossInst:IsA("Model") and bossInst:GetPivot() or bossInst.CFrame
+			local look = pivot.LookVector
+			local flat = Vector3.new(look.X, 0, look.Z)
+			if flat.Magnitude < 0.01 then
+				flat = Vector3.new(0, 0, -1)
+			end
+			flat = flat.Unit
+			local pos = Vector3.new(c.X, c.Y - size.Y / 2 + 3, c.Z) - flat * (math.max(size.X, size.Z) / 2 + S.bossDist)
+			local lookAt = Vector3.new(c.X, pos.Y, c.Z)
+			if (lookAt - pos).Magnitude > 0.05 then
+				newCF = CFrame.lookAt(pos, lookAt)
+			else
+				newCF = CFrame.new(pos)
+			end
+		end
+
+		root.CFrame = newCF
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end)
+
+	paint()
+end
+
+---------------------------------------------------------------------
+-- FEATURE: SMILER AVOID (pathfinder)
+---------------------------------------------------------------------
+do
+	local function paint()
+		paintToggle(UI.avoid, "Smiler avoid [" .. KEYS.smilerAvoid.Name .. "]", S.avoid)
+	end
+
+	Act.avoid = function()
+		S.avoid = not S.avoid
+		paint()
+		task.spawn(updateDanger)
+		setStatus(S.avoid and "Smiler avoid on" or "Smiler avoid off")
+	end
+
+	UI.avoidRadius.FocusLost:Connect(function()
+		local v = tonumber(UI.avoidRadius.Text)
+		if v then
+			S.avoidRadius = math.clamp(v, 2, 100)
+		end
+		UI.avoidRadius.Text = tostring(S.avoidRadius)
+		task.spawn(updateDanger)
+	end)
+
+	-- zones follow the smilers (new positions every AVOID_UPDATE seconds)
+	task.spawn(function()
+		while true do
+			task.wait(AVOID_UPDATE)
+			if S.avoid then
+				pcall(updateDanger)
+			end
+		end
+	end)
+
+	paint()
+end
+
+---------------------------------------------------------------------
+-- FEATURE: FULLBRIGHT + NO FOG
+---------------------------------------------------------------------
+do
+	local brightOrig, fogOrig, atmoOrig = nil, nil, nil
+
+	local function paint()
+		paintToggle(UI.fullbright, "Fullbright [" .. KEYS.fullbright.Name .. "]", S.fullbright)
+		paintToggle(UI.noFog, "No fog [" .. KEYS.noFog.Name .. "]", S.noFog)
+	end
+
+	local function applyBright()
+		Lighting.Brightness = 2
+		Lighting.ClockTime = 14
+		Lighting.GlobalShadows = false
+		Lighting.Ambient = Color3.fromRGB(200, 200, 200)
+		Lighting.OutdoorAmbient = Color3.fromRGB(200, 200, 200)
+	end
+
+	local function applyFog()
+		Lighting.FogStart = 0
+		Lighting.FogEnd = 1000000
+		for _, v in ipairs(Lighting:GetChildren()) do
+			if v:IsA("Atmosphere") then
+				if atmoOrig and not atmoOrig[v] then
+					atmoOrig[v] = { Density = v.Density, Haze = v.Haze }
+				end
+				v.Density = 0
+				v.Haze = 0
+			end
+		end
+	end
+
+	Act.fullbright = function()
+		S.fullbright = not S.fullbright
+		if S.fullbright then
+			brightOrig = {
+				Brightness = Lighting.Brightness,
+				ClockTime = Lighting.ClockTime,
+				GlobalShadows = Lighting.GlobalShadows,
+				Ambient = Lighting.Ambient,
+				OutdoorAmbient = Lighting.OutdoorAmbient,
+			}
+		elseif brightOrig then
+			for k, v in pairs(brightOrig) do
+				Lighting[k] = v
+			end
+			brightOrig = nil
+		end
+		paint()
+		setStatus(S.fullbright and "Fullbright on" or "Fullbright off")
+	end
+
+	Act.noFog = function()
+		S.noFog = not S.noFog
+		if S.noFog then
+			fogOrig = { FogStart = Lighting.FogStart, FogEnd = Lighting.FogEnd }
+			atmoOrig = {}
+		elseif fogOrig then
+			for k, v in pairs(fogOrig) do
+				Lighting[k] = v
+			end
+			for a, o in pairs(atmoOrig) do
+				if a.Parent then
+					a.Density = o.Density
+					a.Haze = o.Haze
+				end
+			end
+			fogOrig, atmoOrig = nil, nil
+		end
+		paint()
+		setStatus(S.noFog and "No fog on" or "No fog off")
+	end
+
+	-- keep it applied even if the game changes lighting
+	RunService.Heartbeat:Connect(function()
+		if S.fullbright then applyBright() end
+		if S.noFog then applyFog() end
+	end)
+
+	paint()
+end
+
+---------------------------------------------------------------------
+-- FEATURE: XRAY (parts named "wall" become see-through)
+---------------------------------------------------------------------
+do
+	local xparts = setmetatable({}, { __mode = "k" })
+
+	local function apply(obj)
+		if not obj:IsA("BasePart") or xparts[obj] then return end
+		local cur = obj
+		while cur and cur ~= workspace do
+			if (cur:IsA("BasePart") or cur:IsA("Model")) and normName(cur.Name) == XRAY_NAME then
+				if not isPlayerCharacterPart(obj) then
+					xparts[obj] = true
+					obj.LocalTransparencyModifier = XRAY_TRANSPARENCY
+				end
+				return
+			end
+			cur = cur.Parent
+		end
+	end
+
+	local function paint()
+		paintToggle(UI.xray, "XRay walls [" .. KEYS.xray.Name .. "]", S.xray)
+	end
+
+	Act.xray = function()
+		S.xray = not S.xray
+		if S.xray then
+			for _, obj in ipairs(workspace:GetDescendants()) do
+				apply(obj)
+			end
+		else
+			for p in pairs(xparts) do
+				if p.Parent then
+					p.LocalTransparencyModifier = 0
+				end
+				xparts[p] = nil
+			end
+		end
+		paint()
+		setStatus(S.xray and "XRay on" or "XRay off")
+	end
+
+	workspace.DescendantAdded:Connect(function(obj)
+		if S.xray then
+			task.defer(apply, obj)
+		end
+	end)
+
+	paint()
+end
+
+---------------------------------------------------------------------
+-- FEATURE: ESP buttons (exit / button) + CUSTOM ESP + NAME SUGGESTIONS
+---------------------------------------------------------------------
+do
+	local function paintEsp()
+		paintToggle(UI.espExit, "ESP Exit", espOn.ExitESP)
+		paintToggle(UI.espButton, "ESP Btn", espOn.ButtonESP)
+	end
+
+	Act.espExit = function()
+		setEspEnabled("ExitESP", not espOn.ExitESP)
+		paintEsp()
+	end
+
+	Act.espButton = function()
+		setEspEnabled("ButtonESP", not espOn.ButtonESP)
+		paintEsp()
+	end
+
+	paintEsp()
+
+	local NAMED_COLORS = {
+		red = Color3.fromRGB(255, 0, 0), green = Color3.fromRGB(0, 255, 0),
+		blue = Color3.fromRGB(0, 120, 255), yellow = Color3.fromRGB(255, 255, 0),
+		orange = Color3.fromRGB(255, 140, 0), purple = Color3.fromRGB(170, 0, 255),
+		pink = Color3.fromRGB(255, 105, 180), white = Color3.fromRGB(255, 255, 255),
+		cyan = Color3.fromRGB(0, 255, 255), magenta = Color3.fromRGB(255, 0, 255),
+		black = Color3.fromRGB(0, 0, 0), lime = Color3.fromRGB(150, 255, 0),
+	}
+
+	-- accepts: red | 255,0,0 | #ff0000 | ff0000   (empty = yellow)
+	local function parseColor(text)
+		local s = (text or ""):lower():gsub("%s", "")
+		if s == "" then return Color3.fromRGB(255, 255, 0) end
+		if NAMED_COLORS[s] then return NAMED_COLORS[s] end
+		local r, g, b = s:match("^(%d+),(%d+),(%d+)$")
+		if r then
+			return Color3.fromRGB(
+				math.clamp(tonumber(r), 0, 255),
+				math.clamp(tonumber(g), 0, 255),
+				math.clamp(tonumber(b), 0, 255)
+			)
+		end
+		local hex = s:match("^#?(%x%x%x%x%x%x)$")
+		if hex then
+			return Color3.fromRGB(
+				tonumber(hex:sub(1, 2), 16),
+				tonumber(hex:sub(3, 4), 16),
+				tonumber(hex:sub(5, 6), 16)
+			)
+		end
+		return nil
+	end
+
+	local customESP = {}
+	local customHlCount = 0
+
+	local function keyMatch(entry, obj)
+		local n = normName(obj.Name)
+		if entry.contains then
+			return n:find(entry.key, 1, true) ~= nil
+		end
+		return n == entry.key
+	end
+
+	local function adorn(entry, obj)
+		if entry.adorns[obj] then return end
+
+		local char = player.Character
+		if char and (obj == char or obj:IsDescendantOf(char)) then return end
+		if obj:IsDescendantOf(exitFolder) or obj:IsDescendantOf(buttonFolder) or obj:IsDescendantOf(dangerFolder) then return end
+
+		local p = obj.Parent
+		while p and p ~= workspace do
+			if entry.adorns[p] then return end
+			p = p.Parent
+		end
+
+		local a
+		if customHlCount < 25 then -- Roblox only renders ~31 Highlights at once
+			a = Instance.new("Highlight")
+			a.FillColor = entry.color
+			a.OutlineColor = entry.color
+			a.FillTransparency = 0.5
+			a.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+			customHlCount += 1
+			a.Destroying:Connect(function()
+				customHlCount -= 1
+			end)
+		else
+			a = Instance.new("SelectionBox")
+			a.Color3 = entry.color
+			a.SurfaceColor3 = entry.color
+			a.SurfaceTransparency = 0.6
+			a.LineThickness = 0.05
+			a.Adornee = obj
+		end
+		a.Name = "CustomESP"
+		a.Parent = obj
+		entry.adorns[obj] = a
+	end
+
+	local function removeCustom(key)
+		local entry = customESP[key]
+		if not entry then return end
+		for _, a in pairs(entry.adorns) do
+			a:Destroy()
+		end
+		customESP[key] = nil
+	end
+
+	Act.addEsp = function()
+		local raw = (UI.nameBox.Text or ""):match("^%s*(.-)%s*$")
+		local contains = false
+		if raw:sub(1, 1) == "*" then
+			contains = true
+			raw = raw:sub(2)
+		end
+
+		local key = normName(raw)
+		if key == "" then
+			setStatus("Type a name first")
+			return
+		end
+		local color = parseColor(UI.colorBox.Text)
+		if not color then
+			setStatus("Bad color (use red / 255,0,0 / #ff0000)")
+			return
+		end
+
+		if customESP[key] then
+			removeCustom(key)
+		end
+
+		local entry = { key = key, raw = raw, color = color, contains = contains, adorns = {} }
+		customESP[key] = entry
+
+		for _, obj in ipairs(workspace:GetDescendants()) do
+			if (obj:IsA("Model") or obj:IsA("BasePart")) and keyMatch(entry, obj) then
+				adorn(entry, obj)
+			end
+		end
+
+		local n = 0
+		for _ in pairs(entry.adorns) do
+			n += 1
+		end
+		setStatus("ESP '" .. raw .. "': " .. n .. " found")
+	end
+
+	Act.clearEsp = function()
+		for key in pairs(customESP) do
+			removeCustom(key)
+		end
+		setStatus("Custom ESP cleared")
+	end
+
+	workspace.DescendantAdded:Connect(function(obj)
+		if next(customESP) == nil then return end
+		if not (obj:IsA("Model") or obj:IsA("BasePart")) then return end
+		for _, entry in pairs(customESP) do
+			if keyMatch(entry, obj) then
+				task.defer(adorn, entry, obj)
+			end
+		end
+	end)
+
+	-- name suggestions next to the name box (empty box = no list)
+	local SUGGESTION_LIMIT = 8
+	local nameBox = UI.nameBox
+
+	local suggestFrame = Instance.new("Frame")
+	suggestFrame.Name = "Suggestions"
+	suggestFrame.Size = UDim2.fromOffset(210, 0)
+	suggestFrame.AutomaticSize = Enum.AutomaticSize.Y
+	suggestFrame.Position = UDim2.new(1, 8, 0, 0)
+	suggestFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+	suggestFrame.BackgroundTransparency = 0.1
+	suggestFrame.BorderSizePixel = 0
+	suggestFrame.Visible = false
+	suggestFrame.ZIndex = 10
+	suggestFrame.Parent = nameBox
+
+	local sc = Instance.new("UICorner")
+	sc.CornerRadius = UDim.new(0, 6)
+	sc.Parent = suggestFrame
+
+	local ss = Instance.new("UIStroke")
+	ss.Color = Color3.fromRGB(70, 70, 70)
+	ss.Transparency = 0.4
+	ss.Parent = suggestFrame
+
+	local sp = Instance.new("UIPadding")
+	sp.PaddingTop = UDim.new(0, 3)
+	sp.PaddingBottom = UDim.new(0, 3)
+	sp.PaddingLeft = UDim.new(0, 3)
+	sp.PaddingRight = UDim.new(0, 3)
+	sp.Parent = suggestFrame
+
+	local sl = Instance.new("UIListLayout")
+	sl.Padding = UDim.new(0, 2)
+	sl.SortOrder = Enum.SortOrder.LayoutOrder
+	sl.Parent = suggestFrame
+
+	local nameIndex = {}
+	local nameIndexTime = 0
+	local indexing = false
+	local suppressUntil = 0
+
+	local function hideSuggestions()
+		suggestFrame.Visible = false
+	end
+
+	local function addRow(text, order, color, onPress)
+		local row = Instance.new("TextButton")
+		row.LayoutOrder = order
+		row.Size = UDim2.new(1, 0, 0, 20)
+		row.BackgroundColor3 = Color3.fromRGB(34, 34, 34)
+		row.BorderSizePixel = 0
+		row.AutoButtonColor = onPress ~= nil
+		row.Font = Enum.Font.Gotham
+		row.TextSize = 11
+		row.TextColor3 = color
+		row.TextXAlignment = Enum.TextXAlignment.Left
+		row.TextTruncate = Enum.TextTruncate.AtEnd
+		row.Text = " " .. text
+		row.ZIndex = 11
+		row.Parent = suggestFrame
+
+		local rc = Instance.new("UICorner")
+		rc.CornerRadius = UDim.new(0, 4)
+		rc.Parent = row
+
+		if onPress then
+			row.MouseButton1Down:Connect(onPress)
+		end
+	end
+
+	local function updateSuggestions()
+		for _, c in ipairs(suggestFrame:GetChildren()) do
+			if c:IsA("GuiObject") then
+				c:Destroy()
+			end
+		end
+
+		local q = normName((nameBox.Text:gsub("^%s*%*", "")))
+		if q == "" then
+			hideSuggestions()
+			return
+		end
+
+		local results = {}
+		for name, e in pairs(nameIndex) do
+			local pos = e.key:find(q, 1, true)
+			if pos then
+				local score = (e.key == q and 1) or (pos == 1 and 2) or 3
+				table.insert(results, { name = name, e = e, score = score })
+			end
+		end
+
+		table.sort(results, function(a, b)
+			if a.score ~= b.score then return a.score < b.score end
+			if a.e.count ~= b.e.count then return a.e.count > b.e.count end
+			return a.name < b.name
+		end)
+
+		suggestFrame.Visible = true
+
+		if #results == 0 then
+			if indexing and next(nameIndex) == nil then
+				addRow("searching...", 1, Color3.fromRGB(140, 140, 140), nil)
+			else
+				addRow("no matches", 1, Color3.fromRGB(140, 140, 140), nil)
+			end
+			return
+		end
+
+		for i = 1, math.min(#results, SUGGESTION_LIMIT) do
+			local r = results[i]
+			local label = string.format("%s  (%s x%d)", r.name, r.e.model and "Model" or "Part", r.e.count)
+			addRow(label, i, Color3.fromRGB(235, 235, 235), function()
+				suppressUntil = os.clock() + 0.15
+				nameBox.Text = r.name
+				hideSuggestions()
+			end)
+		end
+	end
+
+	local function rebuildIndex()
+		if indexing then return end
+		indexing = true
+
+		local idx = {}
+		local char = player.Character
+		for i, obj in ipairs(workspace:GetDescendants()) do
+			if i % 4000 == 0 then task.wait() end
+			if (obj:IsA("Model") or obj:IsA("BasePart")) and not obj:IsA("Terrain")
+				and not (char and (obj == char or obj:IsDescendantOf(char)))
+				and not obj:IsDescendantOf(exitFolder)
+				and not obj:IsDescendantOf(buttonFolder)
+				and not obj:IsDescendantOf(dangerFolder) then
+				local e = idx[obj.Name]
+				if not e then
+					e = { key = normName(obj.Name), count = 0, model = false }
+					idx[obj.Name] = e
+				end
+				e.count += 1
+				if obj:IsA("Model") then
+					e.model = true
+				end
+			end
+		end
+
+		nameIndex = idx
+		nameIndexTime = os.clock()
+		indexing = false
+
+		if nameBox:IsFocused() then
+			updateSuggestions()
+		end
+	end
+
+	nameBox:GetPropertyChangedSignal("Text"):Connect(function()
+		if os.clock() < suppressUntil then return end
+		if os.clock() - nameIndexTime > 3 then
+			task.spawn(rebuildIndex)
+		end
+		updateSuggestions()
+	end)
+
+	nameBox.Focused:Connect(function()
+		if os.clock() - nameIndexTime > 3 then
+			task.spawn(rebuildIndex)
+		end
+		updateSuggestions()
+	end)
+
+	nameBox.FocusLost:Connect(function()
+		task.delay(0.25, function()
+			if not nameBox:IsFocused() then
+				hideSuggestions()
+			end
+		end)
+	end)
+end
+
+---------------------------------------------------------------------
+-- FEATURE: TELEPORT TO EXIT / BUTTON (selected one, else nearest)
+-- lands on the spot NEAR the target that has a clear line to its centre
+---------------------------------------------------------------------
+do
+	local function tp(kind)
+		task.spawn(function()
+			local root = getCharacter()
+			if not root then return end
+
+			local target, idx = pickTarget(kind, root)
+			if not target then
+				setStatus("No " .. kind.label:lower() .. " found")
+				return
+			end
+
+			stopWalking()
+			local candidates = getGoalCandidates(target, root.Position)
+			local pos = candidates[1].pos + Vector3.new(0, 3.5, 0)
+			root.CFrame = CFrame.new(pos) * (root.CFrame - root.CFrame.Position)
+			root.AssemblyLinearVelocity = Vector3.zero
+			setStatus("Teleported to " .. kind.label:lower() .. " (" .. paletteEntry(kind, idx).name .. ")")
+		end)
+	end
+
+	Act.tpExit = function() tp(exitKind) end
+	Act.tpButton = function() tp(buttonKind) end
+end
+
+---------------------------------------------------------------------
+-- FEATURE: NOTIFY (how many smilers / buttons / exits)
+---------------------------------------------------------------------
+do
+	local lastSig = nil
+
+	local function counts()
+		local s = #findEntities()
+		local b = #getButtons()
+		local e = #getExits()
+		local boss = findBoss() ~= nil
+		return s, b, e, boss
+	end
+
+	local function text(s, b, e, boss)
+		return string.format("Smilers: %d   Buttons: %d   Exits: %d%s", s, b, e, boss and "   Boss: yes" or "")
+	end
+
+	Act.notify = function()
+		task.spawn(function()
+			local s, b, e, boss = counts()
+			lastSig = text(s, b, e, boss)
+			notify(lastSig)
+		end)
+	end
+
+	local function paint()
+		paintToggle(UI.autoNotify, "Auto notify", S.autoNotify)
+	end
+
+	Act.autoNotify = function()
+		S.autoNotify = not S.autoNotify
+		lastSig = nil
+		paint()
+		setStatus(S.autoNotify and "Auto notify on" or "Auto notify off")
+	end
+
+	task.spawn(function()
+		while true do
+			task.wait(2.5)
+			if S.autoNotify then
+				pcall(function()
+					local s, b, e, boss = counts()
+					local sig = text(s, b, e, boss)
+					if sig ~= lastSig then
+						lastSig = sig
+						notify(sig)
+					end
+				end)
+			end
+		end
+	end)
+
+	paint()
+end
+
+---------------------------------------------------------------------
+-- FEATURE: RADAR (top-down map, OFF by default so joining doesn't lag)
+--  * CanCollide=false parts ignored; floor drawn; ceilings detected + hidden
+--  * paths use the same logic as the pathmaker (incl. smiler avoid)
+--  * exit = green cube, button = red cylinder, smilers = neon red balls
+---------------------------------------------------------------------
+do
+	local viewport = Instance.new("ViewportFrame")
+	viewport.Name = "Radar"
+	viewport.Size = UDim2.fromOffset(MAP_SIZE, MAP_SIZE)
+	viewport.Position = UDim2.new(1, -MAP_SIZE - 12, 0, 12)
+	viewport.BackgroundColor3 = Color3.fromRGB(8, 8, 12)
+	viewport.BorderSizePixel = 0
+	viewport.Ambient = Color3.new(1, 1, 1)
+	viewport.LightColor = Color3.new(0, 0, 0)
+	viewport.Visible = false
+	viewport.Parent = gui
+
+	local vs = Instance.new("UIStroke")
+	vs.Color = Color3.fromRGB(70, 70, 70)
+	vs.Thickness = 1
+	vs.Parent = viewport
+
+	local mapCam = Instance.new("Camera")
+	mapCam.FieldOfView = 25
+	mapCam.Parent = viewport
+	viewport.CurrentCamera = mapCam
+
+	local staticModel = Instance.new("Model")
+	staticModel.Name = "Static"
+	staticModel.Parent = viewport
+
+	local dynModel = Instance.new("Model")
+	dynModel.Name = "Dynamic"
+	dynModel.Parent = viewport
+
+	local legend = Instance.new("TextLabel")
+	legend.Size = UDim2.new(1, -8, 0, 12)
+	legend.Position = UDim2.new(0, 4, 1, -14)
+	legend.BackgroundTransparency = 1
+	legend.Font = Enum.Font.Gotham
+	legend.TextSize = 9
+	legend.TextXAlignment = Enum.TextXAlignment.Left
+	legend.TextColor3 = Color3.fromRGB(150, 150, 150)
+	legend.Text = ""
+	legend.Parent = viewport
+
+	local mapInfo = nil
+	local mapSig = nil
+	local mapZoom = 1
+	local radarData = { exits = {}, buttons = {}, entities = {} }
+	local radarPaths = {}
+	local lastFloorY = nil
+	local lastRefresh, lastPathTime = 0, 0
+	local refreshing, pathBusy = false, false
+
+	local FLOOR_COLOR = Color3.fromRGB(34, 36, 48)
+	local WALL_COLOR = Color3.fromRGB(200, 205, 220)
+	local DOOR_COLOR = Color3.fromRGB(230, 150, 60)
+	local CEIL_COLOR = Color3.fromRGB(120, 160, 255)
+
+	local function floorUnder(root)
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { player.Character, exitFolder, buttonFolder, dangerFolder }
+		params.RespectCanCollide = true
+		local hit = workspace:Raycast(root.Position, Vector3.new(0, -40, 0), params)
+		if hit then
+			lastFloorY = hit.Position.Y
+		elseif not lastFloorY then
+			lastFloorY = root.Position.Y - 3
+		end
+		return lastFloorY
+	end
+
+	local function belongsToTarget(p)
+		local cur = p
+		while cur and cur ~= workspace do
+			if cur:IsA("Model") or cur:IsA("BasePart") then
+				local ln = cur.Name:lower()
+				local nn = normName(cur.Name)
+				if ln == "exit" or ln:find("button", 1, true)
+					or nn:find(ENTITY_NAME, 1, true) or nn:find(BOSS_NAME, 1, true) then
+					return true
+				end
+			end
+			cur = cur.Parent
+		end
+		return false
+	end
+
+	local function addBlock(cf, size, upright, color, transparency, y, h)
+		local part = Instance.new("Part")
+		part.Anchored = true
+		part.CanCollide = false
+		part.CanQuery = false
+		part.CanTouch = false
+		part.CastShadow = false
+		part.Material = Enum.Material.SmoothPlastic
+		part.Color = color
+		part.Transparency = transparency
+		if upright then
+			part.Size = Vector3.new(size.X, h, size.Z)
+			part.CFrame = CFrame.new(cf.X, y, cf.Z) * (cf - cf.Position)
+		else
+			part.Size = size
+			part.CFrame = cf
+		end
+		part.Parent = staticModel
+	end
+
+	local function buildMap(root, floorY)
+		staticModel:ClearAllChildren()
+
+		local minX, maxX = root.Position.X, root.Position.X
+		local minZ, maxZ = root.Position.Z, root.Position.Z
+		local function include(obj)
+			local cf = getBox(obj)
+			minX = math.min(minX, cf.X)
+			maxX = math.max(maxX, cf.X)
+			minZ = math.min(minZ, cf.Z)
+			maxZ = math.max(maxZ, cf.Z)
+		end
+		for _, e in ipairs(radarData.exits) do include(e) end
+		for _, b in ipairs(radarData.buttons) do include(b) end
+
+		minX -= MAP_PAD
+		maxX += MAP_PAD
+		minZ -= MAP_PAD
+		maxZ += MAP_PAD
+		local span = math.max(maxX - minX, maxZ - minZ, 60)
+		local cx, cz = (minX + maxX) / 2, (minZ + maxZ) / 2
+		local half = span / 2
+
+		local drawn, ceilings = 0, 0
+		local descendants = workspace:GetDescendants()
+
+		for i, p in ipairs(descendants) do
+			if i % 2500 == 0 then
+				task.wait()
+				if not S.radar then return end
+			end
+			if drawn >= MAX_MAP_PARTS then break end
+
+			if p:IsA("BasePart") and not p:IsA("Terrain") and p.CanCollide and p.Parent then
+				local cf, size = p.CFrame, p.Size
+				local px, py, pz, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
+				local ex = (math.abs(r00) * size.X + math.abs(r01) * size.Y + math.abs(r02) * size.Z) / 2
+				local ey = (math.abs(r10) * size.X + math.abs(r11) * size.Y + math.abs(r12) * size.Z) / 2
+				local ez = (math.abs(r20) * size.X + math.abs(r21) * size.Y + math.abs(r22) * size.Z) / 2
+
+				if math.abs(px - cx) <= half + ex and math.abs(pz - cz) <= half + ez
+					and ex * 2 <= MAX_MAP_PART and ez * 2 <= MAX_MAP_PART
+					and not isPlayerCharacterPart(p) and not belongsToTarget(p) then
+
+					local minY, maxY = py - ey, py + ey
+					local upright = math.abs(cf.UpVector.Y) > 0.99
+
+					if minY >= floorY + CEILING_HEIGHT then
+						ceilings += 1
+						if SHOW_CEILING then
+							addBlock(cf, size, upright, CEIL_COLOR, 0.85, floorY + 2.4, 0.1)
+							drawn += 1
+						end
+					elseif maxY <= floorY + STEP_HEIGHT then
+						if maxY >= floorY - FLOOR_TOLERANCE then
+							addBlock(cf, size, upright, FLOOR_COLOR, 0, floorY - 0.1, 0.2)
+							drawn += 1
+						end
+					elseif isDoorOrGate(p) then
+						addBlock(cf, size, upright, DOOR_COLOR, 0.4, floorY + 0.6, 1.2)
+						drawn += 1
+					else
+						addBlock(cf, size, upright, WALL_COLOR, 0, floorY + 1, 2)
+						drawn += 1
+					end
+				end
+			end
+		end
+
+		if not S.radar then
+			staticModel:ClearAllChildren()
+			return
+		end
+
+		mapInfo = { cx = cx, cz = cz, span = span, floorY = floorY, ceilings = ceilings, drawn = drawn }
+		legend.Text = string.format("floor Y %.0f | ceilings hidden: %d | scroll = zoom", floorY, ceilings)
+	end
+
+	local function radarRefresh()
+		local root = getCharacter()
+		if not root then return end
+
+		radarData.exits = getExits()
+		radarData.buttons = getButtons()
+		radarData.entities = findEntities()
+		local fy = floorUnder(root)
+
+		local firstExit = "-"
+		local e1 = radarData.exits[1]
+		if e1 then
+			local cf1 = getBox(e1)
+			firstExit = math.floor(cf1.X) .. "," .. math.floor(cf1.Z)
+		end
+		local sig = string.format("%d|%d|%d|%s", math.floor(fy + 0.5), #radarData.exits, #radarData.buttons, firstExit)
+
+		local outside = mapInfo ~= nil and (
+			math.abs(root.Position.X - mapInfo.cx) > mapInfo.span / 2
+			or math.abs(root.Position.Z - mapInfo.cz) > mapInfo.span / 2
+		)
+
+		if sig ~= mapSig or outside then
+			mapSig = sig
+			buildMap(root, fy)
+		end
+	end
+
+	local function refreshRadarPaths()
+		for _, kind in ipairs({ exitKind, buttonKind }) do
+			local root = getCharacter()
+			local target = root and pickTarget(kind, root)
+			local line = nil
+			if target then
+				local wps = findPathToTarget(root.Position, target)
+				if wps then
+					line = { root.Position }
+					for _, wp in ipairs(wps) do
+						table.insert(line, wp.Position)
+					end
+				end
+			end
+			radarPaths[kind.label] = line
+		end
+	end
+
+	local function mkMark(shape, color, size, cf)
+		local p = Instance.new("Part")
+		p.Anchored = true
+		p.CanCollide = false
+		p.CanQuery = false
+		p.CanTouch = false
+		p.CastShadow = false
+		p.Material = Enum.Material.Neon
+		p.Shape = shape
+		p.Color = color
+		p.Size = size
+		p.CFrame = cf
+		p.Parent = dynModel
+	end
+
+	local function updateDynamic(root)
+		dynModel:ClearAllChildren()
+		if not mapInfo then return end
+
+		local y = mapInfo.floorY
+		local m = math.max(4, mapInfo.span / 45)
+		local w = math.max(1.2, mapInfo.span / 160)
+
+		for label, line in pairs(radarPaths) do
+			if line then
+				local color = (label == "Exit") and Color3.fromRGB(60, 255, 120) or Color3.fromRGB(255, 110, 110)
+				for i = 1, #line - 1 do
+					local a = Vector3.new(line[i].X, y + 2.5, line[i].Z)
+					local b = Vector3.new(line[i + 1].X, y + 2.5, line[i + 1].Z)
+					local len = (b - a).Magnitude
+					if len > 0.05 then
+						mkMark(Enum.PartType.Block, color, Vector3.new(w, w, len), CFrame.lookAt(a, b) * CFrame.new(0, 0, -len / 2))
+					end
+				end
+			end
+		end
+
+		for _, e in ipairs(radarData.exits) do
+			if e.Parent then
+				local cf = getBox(e)
+				mkMark(Enum.PartType.Block, Color3.fromRGB(0, 255, 60), Vector3.new(m, m, m), CFrame.new(cf.X, y + 3, cf.Z))
+			end
+		end
+
+		for _, b in ipairs(radarData.buttons) do
+			if b.Parent then
+				local cf = getBox(b)
+				mkMark(
+					Enum.PartType.Cylinder,
+					Color3.fromRGB(255, 40, 40),
+					Vector3.new(m * 0.6, m, m),
+					CFrame.new(cf.X, y + 3, cf.Z) * CFrame.Angles(0, 0, math.pi / 2)
+				)
+			end
+		end
+
+		for _, e in ipairs(radarData.entities) do
+			if e.Parent then
+				local pos = entityPos(e)
+				local size = m * 0.9
+				mkMark(Enum.PartType.Ball, Color3.fromRGB(255, 0, 0), Vector3.new(size, size, size), CFrame.new(pos.X, y + 3.5, pos.Z))
+			end
+		end
+
+		mkMark(Enum.PartType.Ball, Color3.fromRGB(0, 200, 255), Vector3.new(m * 0.8, m * 0.8, m * 0.8), CFrame.new(root.Position.X, y + 4, root.Position.Z))
+	end
+
+	local function updateMapCamera(root)
+		if not mapInfo then return end
+		local focus = Vector3.new(mapInfo.cx, mapInfo.floorY, mapInfo.cz)
+		local view = mapInfo.span
+		if mapZoom > 1.01 then
+			view = mapInfo.span / mapZoom
+			focus = Vector3.new(root.Position.X, mapInfo.floorY, root.Position.Z)
+		end
+		local dist = (view / 2) / math.tan(math.rad(mapCam.FieldOfView / 2))
+		mapCam.CFrame = CFrame.lookAt(focus + Vector3.new(0, dist, 0), focus, Vector3.new(0, 0, -1))
+	end
+
+	local function radarStep()
+		local root = getCharacter()
+		if not root then return end
+		local now = os.clock()
+
+		if now - lastRefresh > 1.5 and not refreshing then
+			lastRefresh = now
+			refreshing = true
+			task.spawn(function()
+				local ok, err = pcall(radarRefresh)
+				if not ok then warn("[Radar] " .. tostring(err)) end
+				refreshing = false
+			end)
+		end
+
+		if now - lastPathTime > 2.5 and not pathBusy and mapInfo then
+			lastPathTime = now
+			pathBusy = true
+			task.spawn(function()
+				local ok, err = pcall(refreshRadarPaths)
+				if not ok then warn("[Radar paths] " .. tostring(err)) end
+				pathBusy = false
+			end)
+		end
+
+		updateDynamic(root)
+		updateMapCamera(root)
+	end
+
+	local function paint()
+		paintToggle(UI.radar, "Radar [" .. KEYS.radar.Name .. "]", S.radar)
+	end
+
+	Act.radar = function()
+		S.radar = not S.radar
+		paint()
+		viewport.Visible = S.radar
+		mapSig, mapInfo = nil, nil
+		if S.radar then
+			lastRefresh, lastPathTime = 0, 0
+			setStatus("Radar on (scroll = zoom)")
+		else
+			staticModel:ClearAllChildren()
+			dynModel:ClearAllChildren()
+			radarPaths = {}
+			legend.Text = ""
+			setStatus("Radar off")
+		end
+	end
+
+	task.spawn(function()
+		while true do
+			task.wait(0.15)
+			if S.radar then
+				local ok, err = pcall(radarStep)
+				if not ok then warn("[Radar] " .. tostring(err)) end
+			end
+		end
+	end)
+
+	viewport.MouseWheelForward:Connect(function()
+		mapZoom = math.min(8, mapZoom * 1.25)
+	end)
+	viewport.MouseWheelBackward:Connect(function()
+		mapZoom = math.max(1, mapZoom / 1.25)
+	end)
+
+	paint()
+end
+
+---------------------------------------------------------------------
+-- TABS
+---------------------------------------------------------------------
+local currentTab = 1
+
+local function setTab(i)
+	currentTab = ((i - 1) % #TAB_NAMES) + 1
+	for idx, f in ipairs(tabFrames) do
+		f.Visible = (idx == currentTab)
+	end
+	for idx, b in ipairs(tabButtons) do
+		b.BackgroundColor3 = (idx == currentTab) and COLOR_ON or COLOR_IDLE
 	end
 end
 
+for i, b in ipairs(tabButtons) do
+	b.MouseButton1Click:Connect(function()
+		setTab(i)
+	end)
+end
+setTab(1)
+
+---------------------------------------------------------------------
+-- BUTTON WIRING
+---------------------------------------------------------------------
+local clickBinds = {
+	{ UI.tpExit, Act.tpExit },
+	{ UI.tpButton, Act.tpButton },
+	{ UI.boss, Act.autoBoss },
+	{ UI.bossMode, Act.bossMode },
+	{ UI.avoid, Act.avoid },
+	{ UI.espExit, Act.espExit },
+	{ UI.espButton, Act.espButton },
+	{ UI.fullbright, Act.fullbright },
+	{ UI.noFog, Act.noFog },
+	{ UI.xray, Act.xray },
+	{ UI.addEsp, Act.addEsp },
+	{ UI.clearEsp, Act.clearEsp },
+	{ UI.noclip, Act.noclip },
+	{ UI.infJump, Act.infJump },
+	{ UI.antiLava, Act.antiLava },
+	{ UI.radar, Act.radar },
+	{ UI.notify, Act.notify },
+	{ UI.autoNotify, Act.autoNotify },
+}
+
+for _, b in ipairs(clickBinds) do
+	b[1].MouseButton1Click:Connect(b[2])
+end
+
+---------------------------------------------------------------------
+-- BUTTON + KEY LOGIC (select / path / move)
+---------------------------------------------------------------------
 local function statusFor(kind, info)
 	if not info or info.mode == "nochar" then return "No character" end
 	if info.mode == "notarget" then
@@ -1853,6 +2510,11 @@ local function statusFor(kind, info)
 	if info.walled and info.walled > 0 then
 		text = text .. "\nWall near " .. info.walled .. " " .. kind.label:lower() .. "(s)"
 	end
+	if info.unsafe and info.unsafe > 0 then
+		text = text .. "\nNo safe route: smiler near path"
+	elseif info.safe and info.safe > 0 then
+		text = text .. "\nAvoiding smilers"
+	end
 	return text
 end
 
@@ -1864,6 +2526,7 @@ local function setupKind(kind)
 	local function doPath()
 		stopWalking()
 		refreshSelector(kind)
+		updateDanger()
 		local _, info = createPaths(kind)
 		setStatus(statusFor(kind, info))
 	end
@@ -1885,8 +2548,13 @@ local function setupKind(kind)
 
 		task.spawn(function()
 			local arrived = false
+			local fails = 0
 
-			for _ = 1, 5 do
+			while fails < 5 do
+				if id ~= walkId then return end
+
+				-- new smiler positions -> route is rebuilt around them
+				updateDanger()
 				if id ~= walkId then return end
 
 				local waypoints, info = createPaths(kind)
@@ -1895,12 +2563,23 @@ local function setupKind(kind)
 					break
 				end
 
-				setStatus(info.mode == "fallback" and "Walking (straight)" or "Walking...")
+				if info.mode == "fallback" then
+					setStatus("Walking (straight)")
+				elseif info.unsafe and info.unsafe > 0 then
+					setStatus("Walking (smiler near!)")
+				elseif info.safe and info.safe > 0 then
+					setStatus("Walking (avoiding smilers)")
+				else
+					setStatus("Walking...")
+				end
 
-				if walkAlong(waypoints, id) then
+				local result = walkAlong(waypoints, id, S.avoid and AVOID_UPDATE or nil)
+				if result == true then
 					arrived = true
 					kind.folder:ClearAllChildren()
 					break
+				elseif result ~= "replan" then
+					fails += 1
 				end
 			end
 
@@ -1926,32 +2605,38 @@ end
 setupKind(exitKind)
 setupKind(buttonKind)
 
+local keyActions = {
+	[KEYS.exitSelect] = function() exitKind.doSelect() end,
+	[KEYS.exitMove] = function() exitKind.doMove() end,
+	[KEYS.exitPath] = function() exitKind.doPath() end,
+	[KEYS.buttonSelect] = function() buttonKind.doSelect() end,
+	[KEYS.buttonMove] = function() buttonKind.doMove() end,
+	[KEYS.buttonPath] = function() buttonKind.doPath() end,
+	[KEYS.exitTp] = Act.tpExit,
+	[KEYS.buttonTp] = Act.tpButton,
+	[KEYS.noclip] = Act.noclip,
+	[KEYS.infJump] = Act.infJump,
+	[KEYS.antiLava] = Act.antiLava,
+	[KEYS.autoBoss] = Act.autoBoss,
+	[KEYS.bossMode] = Act.bossMode,
+	[KEYS.smilerAvoid] = Act.avoid,
+	[KEYS.fullbright] = Act.fullbright,
+	[KEYS.noFog] = Act.noFog,
+	[KEYS.xray] = Act.xray,
+	[KEYS.clearEsp] = Act.clearEsp,
+	[KEYS.radar] = Act.radar,
+	[KEYS.notify] = Act.notify,
+	[KEYS.prevTab] = function() setTab(currentTab - 1) end,
+	[KEYS.nextTab] = function() setTab(currentTab + 1) end,
+	[KEYS.togglePanel] = function() panel.Visible = not panel.Visible end,
+}
+
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
 	if gameProcessed then return end -- ignores keys typed in chat / text boxes
 	if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
 
-	local key = input.KeyCode
-	if key == KEYS.exitSelect then
-		exitKind.doSelect()
-	elseif key == KEYS.exitMove then
-		exitKind.doMove()
-	elseif key == KEYS.exitPath then
-		exitKind.doPath()
-	elseif key == KEYS.buttonSelect then
-		buttonKind.doSelect()
-	elseif key == KEYS.buttonMove then
-		buttonKind.doMove()
-	elseif key == KEYS.buttonPath then
-		buttonKind.doPath()
-	elseif key == KEYS.noclip then
-		setNoclip(not noclipOn)
-	elseif key == KEYS.autoBoss then
-		setAutoBoss(not autoBossOn)
-	elseif key == KEYS.radar then
-		setRadar(not radarOn)
-	elseif key == KEYS.clearEsp then
-		clearCustomESP()
-	elseif key == KEYS.togglePanel then
-		panel.Visible = not panel.Visible
+	local action = keyActions[input.KeyCode]
+	if action then
+		action()
 	end
 end)
