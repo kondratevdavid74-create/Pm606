@@ -34,8 +34,8 @@ local BUTTON_OFF_RED = 50
 local MAX_GOAL_TRIES = 8
 
 -- AUTOBOSS / ENTITIES / RADAR SETTINGS
-local BOSS_NAME = "winningsmile"   -- matches "Winning Smile", "WinningSmile", "winning_smile"...
-local ENTITY_NAME = "smile"        -- smilers (any model/part whose name contains this)
+local BOSS_NAME = "smilingwinner"  -- the boss: matches "Smiling Winner", "SmilingWinner", "smiling_winner"...
+local ENTITY_NAME = "smiler"       -- ONLY smilers. "smile", "smiling" and the boss do NOT count
 local BOSS_UP_DEFAULT = 5          -- studs above the boss (also editable in the panel)
 
 local CEILING_HEIGHT = 5.5         -- parts starting higher than this above the floor = ceiling
@@ -960,7 +960,7 @@ RunService.Stepped:Connect(function()
 end)
 
 ---------------------------------------------------------------------
--- AUTOBOSS (UNTESTED) - hovers above the "Winning Smile" model
+-- AUTOBOSS (UNTESTED) - hovers above the "Smiling Winner" model
 -- height = top of the boss + the "up studs" value from the panel
 -- noclip is forced on while autoboss is on
 ---------------------------------------------------------------------
@@ -1147,6 +1147,7 @@ end)
 --  * paths use the SAME logic as the normal pathmaker (doors/gates
 --    passable, ends NEAR the exit/button with a clear line to its centre)
 --  * exit = green cube, button = red cylinder, smilers = neon red balls
+--  * only "smiler" counts as a smiler (not the boss, not smile/smiling)
 ---------------------------------------------------------------------
 local viewport = Instance.new("ViewportFrame")
 viewport.Name = "Radar"
@@ -1211,13 +1212,16 @@ local function floorUnder(root)
 	return lastFloorY
 end
 
+-- only real smilers ("smiler" in the name). The boss is never counted.
 local function findEntities()
-	local list, boss = {}, nil
+	local list = {}
 	local matched = {}
 	for _, obj in ipairs(workspace:GetDescendants()) do
 		if obj:IsA("Model") or obj:IsA("BasePart") then
 			local n = normName(obj.Name)
-			if n:find(ENTITY_NAME, 1, true) and not isPlayerCharacterPart(obj) then
+			if n:find(ENTITY_NAME, 1, true)
+				and not n:find(BOSS_NAME, 1, true)
+				and not isPlayerCharacterPart(obj) then
 				local nested = false
 				local p = obj.Parent
 				while p and p ~= workspace do
@@ -1230,14 +1234,11 @@ local function findEntities()
 				if not nested then
 					matched[obj] = true
 					table.insert(list, obj)
-					if not boss and n:find(BOSS_NAME, 1, true) then
-						boss = obj
-					end
 				end
 			end
 		end
 	end
-	return list, boss
+	return list
 end
 
 local function entityPos(obj)
@@ -1247,12 +1248,15 @@ local function entityPos(obj)
 	return obj:GetPivot().Position
 end
 
+-- parts of exits / buttons / smilers / the boss are not drawn as map walls
 local function belongsToTarget(p)
 	local cur = p
 	while cur and cur ~= workspace do
 		if cur:IsA("Model") or cur:IsA("BasePart") then
 			local ln = cur.Name:lower()
-			if ln == "exit" or ln:find("button", 1, true) or normName(cur.Name):find(ENTITY_NAME, 1, true) then
+			local nn = normName(cur.Name)
+			if ln == "exit" or ln:find("button", 1, true)
+				or nn:find(ENTITY_NAME, 1, true) or nn:find(BOSS_NAME, 1, true) then
 				return true
 			end
 		end
@@ -1490,11 +1494,11 @@ local function updateDynamic(root)
 		end
 	end
 
-	-- smilers = neon red (boss is bigger)
+	-- smilers = neon red balls (the boss is not shown here)
 	for _, e in ipairs(radarData.entities) do
 		if e.Parent then
 			local pos = entityPos(e)
-			local size = normName(e.Name):find(BOSS_NAME, 1, true) and m * 1.5 or m * 0.9
+			local size = m * 0.9
 			mkMark(Enum.PartType.Ball, Color3.fromRGB(255, 0, 0), Vector3.new(size, size, size), CFrame.new(pos.X, y + 3.5, pos.Z))
 		end
 	end
