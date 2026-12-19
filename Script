@@ -1,6 +1,7 @@
 local Players = game:GetService("Players")
 local PathfindingService = game:GetService("PathfindingService")
 local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
 
 local player = Players.LocalPlayer
 
@@ -32,6 +33,20 @@ local BUTTON_OFF_RED = 50
 
 local MAX_GOAL_TRIES = 8
 
+-- AUTOBOSS / ENTITIES / RADAR SETTINGS
+local BOSS_NAME = "winningsmile"   -- matches "Winning Smile", "WinningSmile", "winning_smile"...
+local ENTITY_NAME = "smile"        -- smilers (any model/part whose name contains this)
+local BOSS_UP_DEFAULT = 5          -- studs above the boss (also editable in the panel)
+
+local CEILING_HEIGHT = 5.5         -- parts starting higher than this above the floor = ceiling
+local STEP_HEIGHT = 1.5            -- parts lower than this above the floor = floor
+local FLOOR_TOLERANCE = 1.5        -- floor top must be this close to your feet level
+local SHOW_CEILING = false         -- ceilings are ALWAYS ignored; true = draw them very faint
+local MAP_SIZE = 280               -- radar size in pixels
+local MAP_PAD = 30                 -- studs of margin around player / exit / button
+local MAX_MAP_PART = 600           -- parts wider than this (baseplates) are not drawn
+local MAX_MAP_PARTS = 6000         -- safety cap against lag
+
 -- KEYBINDS (change any key here)
 local KEYS = {
 	exitSelect   = Enum.KeyCode.Z,
@@ -41,21 +56,44 @@ local KEYS = {
 	buttonMove   = Enum.KeyCode.B,
 	buttonPath   = Enum.KeyCode.N,
 	togglePanel  = Enum.KeyCode.H,
+	noclip       = Enum.KeyCode.G,
+	autoBoss     = Enum.KeyCode.J,
+	radar        = Enum.KeyCode.M,
+	clearEsp     = Enum.KeyCode.L,
 }
 
 ---------------------------------------------------------------------
 -- HIGHLIGHTS (exit = green, button = yellow, off button = none)
+-- can be switched on/off from the panel (ESP Exit / ESP Btn)
 ---------------------------------------------------------------------
-local function createHighlight(obj, fill)
-	if obj:FindFirstChildOfClass("Highlight") then return end
-	if obj.Parent and obj.Parent:FindFirstChildOfClass("Highlight") then return end
+local espOn = { ExitESP = true, ButtonESP = true }
+local espSets = {
+	ExitESP = setmetatable({}, { __mode = "k" }),
+	ButtonESP = setmetatable({}, { __mode = "k" }),
+}
+
+local function createHighlight(obj, fill, tag)
+	if obj:FindFirstChild(tag) then return end
+	if obj.Parent and obj.Parent:FindFirstChild(tag) then return end
 
 	local highlight = Instance.new("Highlight")
+	highlight.Name = tag
 	highlight.FillColor = fill
 	highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
 	highlight.FillTransparency = 0.5
 	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.Enabled = espOn[tag]
 	highlight.Parent = obj
+	espSets[tag][highlight] = true
+end
+
+local function setEspEnabled(tag, on)
+	espOn[tag] = on
+	for h in pairs(espSets[tag]) do
+		if h.Parent then
+			h.Enabled = on
+		end
+	end
 end
 
 local function colorIsOff(color)
@@ -78,11 +116,11 @@ local function buttonIsOff(obj)
 end
 
 local function updateButton(obj)
-	local existing = obj:FindFirstChildOfClass("Highlight")
+	local existing = obj:FindFirstChild("ButtonESP")
 	if buttonIsOff(obj) then
 		if existing then existing:Destroy() end
 	else
-		createHighlight(obj, Color3.fromRGB(255, 255, 0))
+		createHighlight(obj, Color3.fromRGB(255, 255, 0), "ButtonESP")
 	end
 end
 
@@ -114,7 +152,7 @@ local function checkObject(obj)
 	local name = obj.Name:lower()
 
 	if obj:IsA("Model") and name == "exit" then
-		createHighlight(obj, Color3.fromRGB(0, 255, 0))
+		createHighlight(obj, Color3.fromRGB(0, 255, 0), "ExitESP")
 	elseif name:find("button", 1, true) then
 		watchButton(obj)
 	end
@@ -536,9 +574,9 @@ gui.Parent = player:WaitForChild("PlayerGui")
 
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
-panel.Size = UDim2.fromOffset(150, 0)
+panel.Size = UDim2.fromOffset(170, 0)
 panel.AutomaticSize = Enum.AutomaticSize.Y
-panel.Position = UDim2.new(0, 12, 0.5, -90)
+panel.Position = UDim2.new(0, 12, 0.5, -150)
 panel.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
 panel.BackgroundTransparency = 0.15
 panel.BorderSizePixel = 0
@@ -579,11 +617,14 @@ header.TextColor3 = Color3.fromRGB(130, 130, 130)
 header.Text = "• • •"
 header.Parent = panel
 
+local COLOR_IDLE = Color3.fromRGB(38, 38, 38)
+local COLOR_ON = Color3.fromRGB(35, 110, 60)
+
 local function makeButton(text, order)
 	local btn = Instance.new("TextButton")
 	btn.LayoutOrder = order
 	btn.Size = UDim2.new(1, 0, 0, 26)
-	btn.BackgroundColor3 = Color3.fromRGB(38, 38, 38)
+	btn.BackgroundColor3 = COLOR_IDLE
 	btn.BorderSizePixel = 0
 	btn.TextColor3 = Color3.fromRGB(235, 235, 235)
 	btn.Font = Enum.Font.GothamMedium
@@ -616,6 +657,62 @@ local function makeDivider(order)
 	line.Parent = panel
 end
 
+local function makeTextBox(placeholder, order, text)
+	local box = Instance.new("TextBox")
+	box.LayoutOrder = order
+	box.Size = UDim2.new(1, 0, 0, 22)
+	box.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
+	box.BorderSizePixel = 0
+	box.ClearTextOnFocus = false
+	box.Font = Enum.Font.Gotham
+	box.TextSize = 11
+	box.TextColor3 = Color3.fromRGB(235, 235, 235)
+	box.PlaceholderColor3 = Color3.fromRGB(110, 110, 110)
+	box.PlaceholderText = placeholder
+	box.Text = text or ""
+	box.Parent = panel
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 6)
+	corner.Parent = box
+
+	return box
+end
+
+local function makeRow(order)
+	local row = Instance.new("Frame")
+	row.LayoutOrder = order
+	row.Size = UDim2.new(1, 0, 0, 24)
+	row.BackgroundTransparency = 1
+	row.Parent = panel
+
+	local rl = Instance.new("UIListLayout")
+	rl.FillDirection = Enum.FillDirection.Horizontal
+	rl.Padding = UDim.new(0, 4)
+	rl.SortOrder = Enum.SortOrder.LayoutOrder
+	rl.Parent = row
+
+	return row
+end
+
+local function makeRowButton(row, text)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0.5, -2, 1, 0)
+	btn.BackgroundColor3 = COLOR_IDLE
+	btn.BorderSizePixel = 0
+	btn.TextColor3 = Color3.fromRGB(235, 235, 235)
+	btn.Font = Enum.Font.GothamMedium
+	btn.TextSize = 10
+	btn.Text = text
+	btn.Parent = row
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 6)
+	corner.Parent = btn
+
+	return btn
+end
+
 exitKind.selector = makeSelector("[" .. exitKind.selectKey .. "] Exit: All", 2)
 exitKind.moveBtn = makeButton("Move to Exit [" .. exitKind.moveKey .. "]", 3)
 exitKind.pathBtn = makeButton("Create Path [" .. exitKind.pathKey .. "]", 4)
@@ -626,8 +723,27 @@ buttonKind.selector = makeSelector("[" .. buttonKind.selectKey .. "] Button: All
 buttonKind.moveBtn = makeButton("Move to Button [" .. buttonKind.moveKey .. "]", 7)
 buttonKind.pathBtn = makeButton("Create Path [" .. buttonKind.pathKey .. "]", 8)
 
+-- new controls --------------------------------------------------------
+makeDivider(11)
+local noclipBtn = makeButton("", 12)
+local bossBtn = makeButton("", 13)
+local upBox = makeTextBox("up studs above boss", 14, tostring(BOSS_UP_DEFAULT))
+local espRow = makeRow(15)
+local espExitBtn = makeRowButton(espRow, "")
+local espButtonBtn = makeRowButton(espRow, "")
+
+makeDivider(16)
+local nameBox = makeTextBox("model/part name (*=contains)", 17, "")
+local colorBox = makeTextBox("color: red / 255,0,0 / #ff0000", 18, "")
+local customRow = makeRow(19)
+local addEspBtn = makeRowButton(customRow, "Add ESP")
+local clearEspBtn = makeRowButton(customRow, "Clear [" .. KEYS.clearEsp.Name .. "]")
+
+makeDivider(20)
+local radarBtn = makeButton("", 21)
+
 local statusLabel = Instance.new("TextLabel")
-statusLabel.LayoutOrder = 9
+statusLabel.LayoutOrder = 40
 statusLabel.Size = UDim2.new(1, 0, 0, 0)
 statusLabel.AutomaticSize = Enum.AutomaticSize.Y
 statusLabel.BackgroundTransparency = 1
@@ -640,13 +756,18 @@ statusLabel.Visible = false
 statusLabel.Parent = panel
 
 local hint = Instance.new("TextLabel")
-hint.LayoutOrder = 10
-hint.Size = UDim2.new(1, 0, 0, 12)
+hint.LayoutOrder = 50
+hint.Size = UDim2.new(1, 0, 0, 0)
+hint.AutomaticSize = Enum.AutomaticSize.Y
 hint.BackgroundTransparency = 1
 hint.Font = Enum.Font.Gotham
 hint.TextSize = 9
 hint.TextColor3 = Color3.fromRGB(100, 100, 100)
-hint.Text = "[" .. KEYS.togglePanel.Name .. "] hide panel"
+hint.TextWrapped = true
+hint.Text = string.format(
+	"[%s] noclip  [%s] autoboss  [%s] radar\n[%s] clear custom ESP  [%s] hide panel",
+	KEYS.noclip.Name, KEYS.autoBoss.Name, KEYS.radar.Name, KEYS.clearEsp.Name, KEYS.togglePanel.Name
+)
 hint.Parent = panel
 
 local function setStatus(text)
@@ -656,7 +777,7 @@ end
 
 local function setMoveIdle(kind)
 	kind.moveBtn.Text = "Move to " .. kind.label .. " [" .. kind.moveKey .. "]"
-	kind.moveBtn.BackgroundColor3 = Color3.fromRGB(38, 38, 38)
+	kind.moveBtn.BackgroundColor3 = COLOR_IDLE
 end
 
 local function setMoveActive(kind)
@@ -741,6 +862,958 @@ UserInputService.InputChanged:Connect(function(input)
 			startPos.Y.Scale, startPos.Y.Offset + delta.Y
 		)
 	end
+end)
+
+---------------------------------------------------------------------
+-- HELPERS FOR NEW FEATURES
+---------------------------------------------------------------------
+local function normName(s)
+	return (s:lower():gsub("[%s_%-%.]", ""))
+end
+
+local function isPlayerCharacterPart(obj)
+	local p = obj
+	while p and p ~= workspace do
+		if p:IsA("Model") and Players:GetPlayerFromCharacter(p) then
+			return true
+		end
+		p = p.Parent
+	end
+	return false
+end
+
+local function paintToggle(btn, text, on)
+	btn.Text = text .. ": " .. (on and "ON" or "OFF")
+	btn.BackgroundColor3 = on and COLOR_ON or COLOR_IDLE
+end
+
+local NAMED_COLORS = {
+	red = Color3.fromRGB(255, 0, 0), green = Color3.fromRGB(0, 255, 0),
+	blue = Color3.fromRGB(0, 120, 255), yellow = Color3.fromRGB(255, 255, 0),
+	orange = Color3.fromRGB(255, 140, 0), purple = Color3.fromRGB(170, 0, 255),
+	pink = Color3.fromRGB(255, 105, 180), white = Color3.fromRGB(255, 255, 255),
+	cyan = Color3.fromRGB(0, 255, 255), magenta = Color3.fromRGB(255, 0, 255),
+	black = Color3.fromRGB(0, 0, 0), lime = Color3.fromRGB(150, 255, 0),
+}
+
+-- accepts: red | 255,0,0 | #ff0000 | ff0000   (empty = yellow)
+local function parseColor(text)
+	local s = (text or ""):lower():gsub("%s", "")
+	if s == "" then return Color3.fromRGB(255, 255, 0) end
+	if NAMED_COLORS[s] then return NAMED_COLORS[s] end
+	local r, g, b = s:match("^(%d+),(%d+),(%d+)$")
+	if r then
+		return Color3.fromRGB(
+			math.clamp(tonumber(r), 0, 255),
+			math.clamp(tonumber(g), 0, 255),
+			math.clamp(tonumber(b), 0, 255)
+		)
+	end
+	local hex = s:match("^#?(%x%x%x%x%x%x)$")
+	if hex then
+		return Color3.fromRGB(
+			tonumber(hex:sub(1, 2), 16),
+			tonumber(hex:sub(3, 4), 16),
+			tonumber(hex:sub(5, 6), 16)
+		)
+	end
+	return nil
+end
+
+local noclipOn = false
+local autoBossOn = false
+local bossUp = BOSS_UP_DEFAULT
+local radarOn = false
+
+---------------------------------------------------------------------
+-- NOCLIP
+---------------------------------------------------------------------
+local function restoreCollision()
+	local char = player.Character
+	if not char then return end
+	for _, n in ipairs({ "HumanoidRootPart", "Head", "Torso", "UpperTorso", "LowerTorso" }) do
+		local p = char:FindFirstChild(n)
+		if p and p:IsA("BasePart") then
+			p.CanCollide = true
+		end
+	end
+end
+
+local function setNoclip(on)
+	noclipOn = on
+	paintToggle(noclipBtn, "Noclip [" .. KEYS.noclip.Name .. "]", on)
+	if not on and not autoBossOn then
+		restoreCollision()
+	end
+	setStatus(on and "Noclip on" or "Noclip off")
+end
+
+RunService.Stepped:Connect(function()
+	if not (noclipOn or autoBossOn) then return end
+	local char = player.Character
+	if not char then return end
+	for _, p in ipairs(char:GetDescendants()) do
+		if p:IsA("BasePart") and p.CanCollide then
+			p.CanCollide = false
+		end
+	end
+end)
+
+---------------------------------------------------------------------
+-- AUTOBOSS (UNTESTED) - hovers above the "Winning Smile" model
+-- height = top of the boss + the "up studs" value from the panel
+-- noclip is forced on while autoboss is on
+---------------------------------------------------------------------
+local bossInst = nil
+
+local function findBoss()
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if (obj:IsA("Model") or obj:IsA("BasePart"))
+			and normName(obj.Name):find(BOSS_NAME, 1, true)
+			and not isPlayerCharacterPart(obj) then
+			local top = obj
+			while top.Parent and top.Parent ~= workspace
+				and normName(top.Parent.Name):find(BOSS_NAME, 1, true) do
+				top = top.Parent
+			end
+			return top
+		end
+	end
+	return nil
+end
+
+local function setAutoBoss(on)
+	autoBossOn = on
+	bossInst = nil
+	paintToggle(bossBtn, "AutoBoss [" .. KEYS.autoBoss.Name .. "] (untested)", on)
+	if not on and not noclipOn then
+		restoreCollision()
+	end
+	setStatus(on and "AutoBoss on (untested)" or "AutoBoss off")
+end
+
+task.spawn(function()
+	while true do
+		task.wait(0.5)
+		if autoBossOn and not (bossInst and bossInst.Parent) then
+			bossInst = findBoss()
+		end
+	end
+end)
+
+local bossMsgShown = false
+RunService.Heartbeat:Connect(function()
+	if not autoBossOn then return end
+	local root = getCharacter()
+	if not root then return end
+
+	if not (bossInst and bossInst.Parent) then
+		if not bossMsgShown then
+			bossMsgShown = true
+			setStatus("AutoBoss: waiting for boss...")
+		end
+		return
+	end
+	if bossMsgShown then
+		bossMsgShown = false
+		setStatus("AutoBoss: above boss")
+	end
+
+	local cf, size = getBox(bossInst)
+	local pos = Vector3.new(cf.Position.X, cf.Position.Y + size.Y / 2 + bossUp, cf.Position.Z)
+	root.CFrame = CFrame.new(pos) * (root.CFrame - root.CFrame.Position)
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+end)
+
+---------------------------------------------------------------------
+-- CUSTOM ESP (type a model/part name + color)
+-- name matches exactly (ignores case/spaces/_), start with * to match
+-- anything CONTAINING the text, e.g. *wall
+---------------------------------------------------------------------
+local customESP = {}
+local customHlCount = 0
+
+local function customKeyMatch(entry, obj)
+	local n = normName(obj.Name)
+	if entry.contains then
+		return n:find(entry.key, 1, true) ~= nil
+	end
+	return n == entry.key
+end
+
+local function adornCustom(entry, obj)
+	if entry.adorns[obj] then return end
+
+	local char = player.Character
+	if char and (obj == char or obj:IsDescendantOf(char)) then return end
+	if obj:IsDescendantOf(exitFolder) or obj:IsDescendantOf(buttonFolder) then return end
+
+	local p = obj.Parent
+	while p and p ~= workspace do
+		if entry.adorns[p] then return end
+		p = p.Parent
+	end
+
+	local a
+	if customHlCount < 25 then -- Roblox only renders ~31 Highlights at once
+		a = Instance.new("Highlight")
+		a.FillColor = entry.color
+		a.OutlineColor = entry.color
+		a.FillTransparency = 0.5
+		a.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		customHlCount += 1
+		a.Destroying:Connect(function()
+			customHlCount -= 1
+		end)
+	else
+		a = Instance.new("SelectionBox")
+		a.Color3 = entry.color
+		a.SurfaceColor3 = entry.color
+		a.SurfaceTransparency = 0.6
+		a.LineThickness = 0.05
+		a.Adornee = obj
+	end
+	a.Name = "CustomESP"
+	a.Parent = obj
+	entry.adorns[obj] = a
+end
+
+local function removeCustom(key)
+	local entry = customESP[key]
+	if not entry then return end
+	for _, a in pairs(entry.adorns) do
+		a:Destroy()
+	end
+	customESP[key] = nil
+end
+
+local function addCustomESP(raw, colorText)
+	raw = (raw or ""):match("^%s*(.-)%s*$")
+	local contains = false
+	if raw:sub(1, 1) == "*" then
+		contains = true
+		raw = raw:sub(2)
+	end
+
+	local key = normName(raw)
+	if key == "" then return false, "Type a name first" end
+	local color = parseColor(colorText)
+	if not color then return false, "Bad color (use red / 255,0,0 / #ff0000)" end
+
+	if customESP[key] then
+		removeCustom(key)
+	end
+
+	local entry = { key = key, raw = raw, color = color, contains = contains, adorns = {} }
+	customESP[key] = entry
+
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if (obj:IsA("Model") or obj:IsA("BasePart")) and customKeyMatch(entry, obj) then
+			adornCustom(entry, obj)
+		end
+	end
+
+	local n = 0
+	for _ in pairs(entry.adorns) do
+		n += 1
+	end
+	return true, "ESP '" .. raw .. "': " .. n .. " found"
+end
+
+local function clearCustomESP()
+	for key in pairs(customESP) do
+		removeCustom(key)
+	end
+	setStatus("Custom ESP cleared")
+end
+
+workspace.DescendantAdded:Connect(function(obj)
+	if next(customESP) == nil then return end
+	if not (obj:IsA("Model") or obj:IsA("BasePart")) then return end
+	for _, entry in pairs(customESP) do
+		if customKeyMatch(entry, obj) then
+			task.defer(adornCustom, entry, obj)
+		end
+	end
+end)
+
+---------------------------------------------------------------------
+-- RADAR (top-down map, OFF by default so joining doesn't lag)
+--  * CanCollide=false parts are ignored
+--  * floor = collidable parts whose top is near your feet
+--  * ceiling = parts starting above head height -> detected, NOT drawn
+--  * walls = everything else collidable (doors/gates drawn orange)
+--  * paths use the SAME logic as the normal pathmaker (doors/gates
+--    passable, ends NEAR the exit/button with a clear line to its centre)
+--  * exit = green cube, button = red cylinder, smilers = neon red balls
+---------------------------------------------------------------------
+local viewport = Instance.new("ViewportFrame")
+viewport.Name = "Radar"
+viewport.Size = UDim2.fromOffset(MAP_SIZE, MAP_SIZE)
+viewport.Position = UDim2.new(1, -MAP_SIZE - 12, 0, 12)
+viewport.BackgroundColor3 = Color3.fromRGB(8, 8, 12)
+viewport.BorderSizePixel = 0
+viewport.Ambient = Color3.new(1, 1, 1)
+viewport.LightColor = Color3.new(0, 0, 0)
+viewport.Visible = false
+viewport.Parent = gui
+
+local viewportStroke = Instance.new("UIStroke")
+viewportStroke.Color = Color3.fromRGB(70, 70, 70)
+viewportStroke.Thickness = 1
+viewportStroke.Parent = viewport
+
+local mapCam = Instance.new("Camera")
+mapCam.FieldOfView = 25
+mapCam.Parent = viewport
+viewport.CurrentCamera = mapCam
+
+local staticModel = Instance.new("Model")
+staticModel.Name = "Static"
+staticModel.Parent = viewport
+
+local dynModel = Instance.new("Model")
+dynModel.Name = "Dynamic"
+dynModel.Parent = viewport
+
+local legend = Instance.new("TextLabel")
+legend.Size = UDim2.new(1, -8, 0, 12)
+legend.Position = UDim2.new(0, 4, 1, -14)
+legend.BackgroundTransparency = 1
+legend.Font = Enum.Font.Gotham
+legend.TextSize = 9
+legend.TextXAlignment = Enum.TextXAlignment.Left
+legend.TextColor3 = Color3.fromRGB(150, 150, 150)
+legend.Text = ""
+legend.Parent = viewport
+
+local mapInfo = nil
+local mapSig = nil
+local mapZoom = 1
+local radarData = { exits = {}, buttons = {}, entities = {} }
+local radarPaths = {}
+local lastFloorY = nil
+local lastRefresh, lastPathTime = 0, 0
+local refreshing, pathBusy = false, false
+
+local function floorUnder(root)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { player.Character, exitFolder, buttonFolder }
+	params.RespectCanCollide = true
+	local hit = workspace:Raycast(root.Position, Vector3.new(0, -40, 0), params)
+	if hit then
+		lastFloorY = hit.Position.Y
+	elseif not lastFloorY then
+		lastFloorY = root.Position.Y - 3
+	end
+	return lastFloorY
+end
+
+local function findEntities()
+	local list, boss = {}, nil
+	local matched = {}
+	for _, obj in ipairs(workspace:GetDescendants()) do
+		if obj:IsA("Model") or obj:IsA("BasePart") then
+			local n = normName(obj.Name)
+			if n:find(ENTITY_NAME, 1, true) and not isPlayerCharacterPart(obj) then
+				local nested = false
+				local p = obj.Parent
+				while p and p ~= workspace do
+					if matched[p] then
+						nested = true
+						break
+					end
+					p = p.Parent
+				end
+				if not nested then
+					matched[obj] = true
+					table.insert(list, obj)
+					if not boss and n:find(BOSS_NAME, 1, true) then
+						boss = obj
+					end
+				end
+			end
+		end
+	end
+	return list, boss
+end
+
+local function entityPos(obj)
+	if obj:IsA("BasePart") then
+		return obj.Position
+	end
+	return obj:GetPivot().Position
+end
+
+local function belongsToTarget(p)
+	local cur = p
+	while cur and cur ~= workspace do
+		if cur:IsA("Model") or cur:IsA("BasePart") then
+			local ln = cur.Name:lower()
+			if ln == "exit" or ln:find("button", 1, true) or normName(cur.Name):find(ENTITY_NAME, 1, true) then
+				return true
+			end
+		end
+		cur = cur.Parent
+	end
+	return false
+end
+
+local function addBlock(cf, size, upright, color, transparency, y, h)
+	local part = Instance.new("Part")
+	part.Anchored = true
+	part.CanCollide = false
+	part.CanQuery = false
+	part.CanTouch = false
+	part.CastShadow = false
+	part.Material = Enum.Material.SmoothPlastic
+	part.Color = color
+	part.Transparency = transparency
+	if upright then
+		part.Size = Vector3.new(size.X, h, size.Z)
+		part.CFrame = CFrame.new(cf.X, y, cf.Z) * (cf - cf.Position)
+	else
+		part.Size = size
+		part.CFrame = cf
+	end
+	part.Parent = staticModel
+end
+
+local FLOOR_COLOR = Color3.fromRGB(34, 36, 48)
+local WALL_COLOR = Color3.fromRGB(200, 205, 220)
+local DOOR_COLOR = Color3.fromRGB(230, 150, 60)
+local CEIL_COLOR = Color3.fromRGB(120, 160, 255)
+
+local function buildMap(root, floorY)
+	staticModel:ClearAllChildren()
+
+	local minX, maxX = root.Position.X, root.Position.X
+	local minZ, maxZ = root.Position.Z, root.Position.Z
+	local function include(obj)
+		local cf = getBox(obj)
+		minX = math.min(minX, cf.X)
+		maxX = math.max(maxX, cf.X)
+		minZ = math.min(minZ, cf.Z)
+		maxZ = math.max(maxZ, cf.Z)
+	end
+	for _, e in ipairs(radarData.exits) do include(e) end
+	for _, b in ipairs(radarData.buttons) do include(b) end
+
+	minX -= MAP_PAD
+	maxX += MAP_PAD
+	minZ -= MAP_PAD
+	maxZ += MAP_PAD
+	local span = math.max(maxX - minX, maxZ - minZ, 60)
+	local cx, cz = (minX + maxX) / 2, (minZ + maxZ) / 2
+	local half = span / 2
+
+	local drawn, ceilings = 0, 0
+	local descendants = workspace:GetDescendants()
+
+	for i, p in ipairs(descendants) do
+		if i % 2500 == 0 then
+			task.wait()
+			if not radarOn then return end
+		end
+		if drawn >= MAX_MAP_PARTS then break end
+
+		if p:IsA("BasePart") and not p:IsA("Terrain") and p.CanCollide and p.Parent then
+			local cf, size = p.CFrame, p.Size
+			local px, py, pz, r00, r01, r02, r10, r11, r12, r20, r21, r22 = cf:GetComponents()
+			local ex = (math.abs(r00) * size.X + math.abs(r01) * size.Y + math.abs(r02) * size.Z) / 2
+			local ey = (math.abs(r10) * size.X + math.abs(r11) * size.Y + math.abs(r12) * size.Z) / 2
+			local ez = (math.abs(r20) * size.X + math.abs(r21) * size.Y + math.abs(r22) * size.Z) / 2
+
+			if math.abs(px - cx) <= half + ex and math.abs(pz - cz) <= half + ez
+				and ex * 2 <= MAX_MAP_PART and ez * 2 <= MAX_MAP_PART
+				and not isPlayerCharacterPart(p) and not belongsToTarget(p) then
+
+				local minY, maxY = py - ey, py + ey
+				local upright = math.abs(cf.UpVector.Y) > 0.99
+
+				if minY >= floorY + CEILING_HEIGHT then
+					-- CEILING: detected, ignored, invisible
+					ceilings += 1
+					if SHOW_CEILING then
+						addBlock(cf, size, upright, CEIL_COLOR, 0.85, floorY + 2.4, 0.1)
+						drawn += 1
+					end
+				elseif maxY <= floorY + STEP_HEIGHT then
+					-- FLOOR
+					if maxY >= floorY - FLOOR_TOLERANCE then
+						addBlock(cf, size, upright, FLOOR_COLOR, 0, floorY - 0.1, 0.2)
+						drawn += 1
+					end
+				elseif isDoorOrGate(p) then
+					addBlock(cf, size, upright, DOOR_COLOR, 0.4, floorY + 0.6, 1.2)
+					drawn += 1
+				else
+					addBlock(cf, size, upright, WALL_COLOR, 0, floorY + 1, 2)
+					drawn += 1
+				end
+			end
+		end
+	end
+
+	if not radarOn then
+		staticModel:ClearAllChildren()
+		return
+	end
+
+	mapInfo = { cx = cx, cz = cz, span = span, floorY = floorY, ceilings = ceilings, drawn = drawn }
+	legend.Text = string.format("floor Y %.0f | ceilings hidden: %d | scroll = zoom", floorY, ceilings)
+end
+
+local function radarRefresh()
+	local root = getCharacter()
+	if not root then return end
+
+	radarData.exits = getExits()
+	radarData.buttons = getButtons()
+	radarData.entities = findEntities()
+	local fy = floorUnder(root)
+
+	local firstExit = "-"
+	local e1 = radarData.exits[1]
+	if e1 then
+		local cf1 = getBox(e1)
+		firstExit = math.floor(cf1.X) .. "," .. math.floor(cf1.Z)
+	end
+	local sig = string.format("%d|%d|%d|%s", math.floor(fy + 0.5), #radarData.exits, #radarData.buttons, firstExit)
+
+	local outside = mapInfo ~= nil and (
+		math.abs(root.Position.X - mapInfo.cx) > mapInfo.span / 2
+		or math.abs(root.Position.Z - mapInfo.cz) > mapInfo.span / 2
+	)
+
+	if sig ~= mapSig or outside then
+		mapSig = sig
+		buildMap(root, fy)
+	end
+end
+
+local function pickTarget(kind, root)
+	local list = kind.getTargets()
+	if #list == 0 then return nil end
+	if kind.selected then
+		for _, t in ipairs(list) do
+			if t == kind.selected then return t end
+		end
+	end
+	local best, bestD = nil, nil
+	for _, t in ipairs(list) do
+		local cf = getBox(t)
+		local d = (cf.Position - root.Position).Magnitude
+		if not bestD or d < bestD then
+			best, bestD = t, d
+		end
+	end
+	return best
+end
+
+local function refreshRadarPaths()
+	for _, kind in ipairs({ exitKind, buttonKind }) do
+		local root = getCharacter()
+		local target = root and pickTarget(kind, root)
+		local line = nil
+		if target then
+			local wps = findPathToTarget(root.Position, target)
+			if wps then
+				line = { root.Position }
+				for _, wp in ipairs(wps) do
+					table.insert(line, wp.Position)
+				end
+			end
+		end
+		radarPaths[kind.label] = line
+	end
+end
+
+local function mkMark(shape, color, size, cf)
+	local p = Instance.new("Part")
+	p.Anchored = true
+	p.CanCollide = false
+	p.CanQuery = false
+	p.CanTouch = false
+	p.CastShadow = false
+	p.Material = Enum.Material.Neon
+	p.Shape = shape
+	p.Color = color
+	p.Size = size
+	p.CFrame = cf
+	p.Parent = dynModel
+end
+
+local function updateDynamic(root)
+	dynModel:ClearAllChildren()
+	if not mapInfo then return end
+
+	local y = mapInfo.floorY
+	local m = math.max(4, mapInfo.span / 45)
+	local w = math.max(1.2, mapInfo.span / 160)
+
+	-- paths
+	for label, line in pairs(radarPaths) do
+		if line then
+			local color = (label == "Exit") and Color3.fromRGB(60, 255, 120) or Color3.fromRGB(255, 110, 110)
+			for i = 1, #line - 1 do
+				local a = Vector3.new(line[i].X, y + 2.5, line[i].Z)
+				local b = Vector3.new(line[i + 1].X, y + 2.5, line[i + 1].Z)
+				local len = (b - a).Magnitude
+				if len > 0.05 then
+					mkMark(Enum.PartType.Block, color, Vector3.new(w, w, len), CFrame.lookAt(a, b) * CFrame.new(0, 0, -len / 2))
+				end
+			end
+		end
+	end
+
+	-- exits = green cubes
+	for _, e in ipairs(radarData.exits) do
+		if e.Parent then
+			local cf = getBox(e)
+			mkMark(Enum.PartType.Block, Color3.fromRGB(0, 255, 60), Vector3.new(m, m, m), CFrame.new(cf.X, y + 3, cf.Z))
+		end
+	end
+
+	-- buttons = red cylinders (cylinder axis is X, so rotate it upright)
+	for _, b in ipairs(radarData.buttons) do
+		if b.Parent then
+			local cf = getBox(b)
+			mkMark(
+				Enum.PartType.Cylinder,
+				Color3.fromRGB(255, 40, 40),
+				Vector3.new(m * 0.6, m, m),
+				CFrame.new(cf.X, y + 3, cf.Z) * CFrame.Angles(0, 0, math.pi / 2)
+			)
+		end
+	end
+
+	-- smilers = neon red (boss is bigger)
+	for _, e in ipairs(radarData.entities) do
+		if e.Parent then
+			local pos = entityPos(e)
+			local size = normName(e.Name):find(BOSS_NAME, 1, true) and m * 1.5 or m * 0.9
+			mkMark(Enum.PartType.Ball, Color3.fromRGB(255, 0, 0), Vector3.new(size, size, size), CFrame.new(pos.X, y + 3.5, pos.Z))
+		end
+	end
+
+	-- you
+	mkMark(Enum.PartType.Ball, Color3.fromRGB(0, 200, 255), Vector3.new(m * 0.8, m * 0.8, m * 0.8), CFrame.new(root.Position.X, y + 4, root.Position.Z))
+end
+
+local function updateMapCamera(root)
+	if not mapInfo then return end
+	local focus = Vector3.new(mapInfo.cx, mapInfo.floorY, mapInfo.cz)
+	local view = mapInfo.span
+	if mapZoom > 1.01 then
+		view = mapInfo.span / mapZoom
+		focus = Vector3.new(root.Position.X, mapInfo.floorY, root.Position.Z)
+	end
+	local dist = (view / 2) / math.tan(math.rad(mapCam.FieldOfView / 2))
+	mapCam.CFrame = CFrame.lookAt(focus + Vector3.new(0, dist, 0), focus, Vector3.new(0, 0, -1))
+end
+
+local function radarStep()
+	local root = getCharacter()
+	if not root then return end
+	local now = os.clock()
+
+	if now - lastRefresh > 1.5 and not refreshing then
+		lastRefresh = now
+		refreshing = true
+		task.spawn(function()
+			local ok, err = pcall(radarRefresh)
+			if not ok then warn("[Radar] " .. tostring(err)) end
+			refreshing = false
+		end)
+	end
+
+	if now - lastPathTime > 2.5 and not pathBusy and mapInfo then
+		lastPathTime = now
+		pathBusy = true
+		task.spawn(function()
+			local ok, err = pcall(refreshRadarPaths)
+			if not ok then warn("[Radar paths] " .. tostring(err)) end
+			pathBusy = false
+		end)
+	end
+
+	updateDynamic(root)
+	updateMapCamera(root)
+end
+
+local function setRadar(on)
+	radarOn = on
+	paintToggle(radarBtn, "Radar [" .. KEYS.radar.Name .. "]", on)
+	viewport.Visible = on
+	mapSig, mapInfo = nil, nil
+	if on then
+		lastRefresh, lastPathTime = 0, 0
+		setStatus("Radar on (scroll = zoom)")
+	else
+		staticModel:ClearAllChildren()
+		dynModel:ClearAllChildren()
+		radarPaths = {}
+		legend.Text = ""
+		setStatus("Radar off")
+	end
+end
+
+task.spawn(function()
+	while true do
+		task.wait(0.15)
+		if radarOn then
+			local ok, err = pcall(radarStep)
+			if not ok then warn("[Radar] " .. tostring(err)) end
+		end
+	end
+end)
+
+viewport.MouseWheelForward:Connect(function()
+	mapZoom = math.min(8, mapZoom * 1.25)
+end)
+viewport.MouseWheelBackward:Connect(function()
+	mapZoom = math.max(1, mapZoom / 1.25)
+end)
+
+---------------------------------------------------------------------
+-- NEW CONTROLS WIRING
+---------------------------------------------------------------------
+local function refreshEspButtons()
+	paintToggle(espExitBtn, "ESP Exit", espOn.ExitESP)
+	paintToggle(espButtonBtn, "ESP Btn", espOn.ButtonESP)
+end
+
+bossBtn.TextWrapped = true
+bossBtn.Size = UDim2.new(1, 0, 0, 34)
+
+paintToggle(noclipBtn, "Noclip [" .. KEYS.noclip.Name .. "]", false)
+paintToggle(bossBtn, "AutoBoss [" .. KEYS.autoBoss.Name .. "] (untested)", false)
+paintToggle(radarBtn, "Radar [" .. KEYS.radar.Name .. "]", false)
+refreshEspButtons()
+
+noclipBtn.MouseButton1Click:Connect(function()
+	setNoclip(not noclipOn)
+end)
+
+bossBtn.MouseButton1Click:Connect(function()
+	setAutoBoss(not autoBossOn)
+end)
+
+radarBtn.MouseButton1Click:Connect(function()
+	setRadar(not radarOn)
+end)
+
+espExitBtn.MouseButton1Click:Connect(function()
+	setEspEnabled("ExitESP", not espOn.ExitESP)
+	refreshEspButtons()
+end)
+
+espButtonBtn.MouseButton1Click:Connect(function()
+	setEspEnabled("ButtonESP", not espOn.ButtonESP)
+	refreshEspButtons()
+end)
+
+addEspBtn.MouseButton1Click:Connect(function()
+	local _, msg = addCustomESP(nameBox.Text, colorBox.Text)
+	setStatus(msg)
+end)
+
+clearEspBtn.MouseButton1Click:Connect(clearCustomESP)
+
+upBox.FocusLost:Connect(function()
+	local v = tonumber(upBox.Text)
+	if v then
+		bossUp = math.clamp(v, -100, 500)
+	end
+	upBox.Text = tostring(bossUp)
+end)
+
+---------------------------------------------------------------------
+-- NAME SUGGESTIONS (list next to the name box while typing)
+-- shows parts/models whose names match what you typed
+-- click an entry to fill the box. Empty box = no list.
+---------------------------------------------------------------------
+local SUGGESTION_LIMIT = 8
+
+local suggestFrame = Instance.new("Frame")
+suggestFrame.Name = "Suggestions"
+suggestFrame.Size = UDim2.fromOffset(210, 0)
+suggestFrame.AutomaticSize = Enum.AutomaticSize.Y
+suggestFrame.Position = UDim2.new(1, 8, 0, 0) -- right next to the name box
+suggestFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+suggestFrame.BackgroundTransparency = 0.1
+suggestFrame.BorderSizePixel = 0
+suggestFrame.Visible = false
+suggestFrame.ZIndex = 10
+suggestFrame.Parent = nameBox
+
+local suggestCorner = Instance.new("UICorner")
+suggestCorner.CornerRadius = UDim.new(0, 6)
+suggestCorner.Parent = suggestFrame
+
+local suggestStroke = Instance.new("UIStroke")
+suggestStroke.Color = Color3.fromRGB(70, 70, 70)
+suggestStroke.Transparency = 0.4
+suggestStroke.Parent = suggestFrame
+
+local suggestPadding = Instance.new("UIPadding")
+suggestPadding.PaddingTop = UDim.new(0, 3)
+suggestPadding.PaddingBottom = UDim.new(0, 3)
+suggestPadding.PaddingLeft = UDim.new(0, 3)
+suggestPadding.PaddingRight = UDim.new(0, 3)
+suggestPadding.Parent = suggestFrame
+
+local suggestLayout = Instance.new("UIListLayout")
+suggestLayout.Padding = UDim.new(0, 2)
+suggestLayout.SortOrder = Enum.SortOrder.LayoutOrder
+suggestLayout.Parent = suggestFrame
+
+local nameIndex = {}       -- [name] = { key = normalized, count = n, model = bool }
+local nameIndexTime = 0
+local indexing = false
+local suppressUntil = 0
+
+local function hideSuggestions()
+	suggestFrame.Visible = false
+end
+
+local function clearSuggestionRows()
+	for _, c in ipairs(suggestFrame:GetChildren()) do
+		if c:IsA("GuiObject") then
+			c:Destroy()
+		end
+	end
+end
+
+local function addSuggestionRow(text, order, color, onPress)
+	local row = Instance.new("TextButton")
+	row.LayoutOrder = order
+	row.Size = UDim2.new(1, 0, 0, 20)
+	row.BackgroundColor3 = Color3.fromRGB(34, 34, 34)
+	row.BorderSizePixel = 0
+	row.AutoButtonColor = onPress ~= nil
+	row.Font = Enum.Font.Gotham
+	row.TextSize = 11
+	row.TextColor3 = color
+	row.TextXAlignment = Enum.TextXAlignment.Left
+	row.TextTruncate = Enum.TextTruncate.AtEnd
+	row.Text = " " .. text
+	row.ZIndex = 11
+	row.Parent = suggestFrame
+
+	local rc = Instance.new("UICorner")
+	rc.CornerRadius = UDim.new(0, 4)
+	rc.Parent = row
+
+	if onPress then
+		-- MouseButton1Down so it still works when the box loses focus
+		row.MouseButton1Down:Connect(onPress)
+	end
+end
+
+local function updateSuggestions()
+	clearSuggestionRows()
+
+	local q = normName((nameBox.Text:gsub("^%s*%*", "")))
+	if q == "" then
+		hideSuggestions()
+		return
+	end
+
+	local results = {}
+	for name, e in pairs(nameIndex) do
+		local pos = e.key:find(q, 1, true)
+		if pos then
+			local score = (e.key == q and 1) or (pos == 1 and 2) or 3
+			table.insert(results, { name = name, e = e, score = score })
+		end
+	end
+
+	table.sort(results, function(a, b)
+		if a.score ~= b.score then return a.score < b.score end
+		if a.e.count ~= b.e.count then return a.e.count > b.e.count end
+		return a.name < b.name
+	end)
+
+	suggestFrame.Visible = true
+
+	if #results == 0 then
+		if indexing and next(nameIndex) == nil then
+			addSuggestionRow("searching...", 1, Color3.fromRGB(140, 140, 140), nil)
+		else
+			addSuggestionRow("no matches", 1, Color3.fromRGB(140, 140, 140), nil)
+		end
+		return
+	end
+
+	for i = 1, math.min(#results, SUGGESTION_LIMIT) do
+		local r = results[i]
+		local label = string.format("%s  (%s x%d)", r.name, r.e.model and "Model" or "Part", r.e.count)
+		addSuggestionRow(label, i, Color3.fromRGB(235, 235, 235), function()
+			suppressUntil = os.clock() + 0.15
+			nameBox.Text = r.name
+			hideSuggestions()
+		end)
+	end
+end
+
+local function rebuildNameIndex()
+	if indexing then return end
+	indexing = true
+
+	local idx = {}
+	local char = player.Character
+	for i, obj in ipairs(workspace:GetDescendants()) do
+		if i % 4000 == 0 then task.wait() end
+		if (obj:IsA("Model") or obj:IsA("BasePart")) and not obj:IsA("Terrain")
+			and not (char and (obj == char or obj:IsDescendantOf(char)))
+			and not obj:IsDescendantOf(exitFolder)
+			and not obj:IsDescendantOf(buttonFolder) then
+			local e = idx[obj.Name]
+			if not e then
+				e = { key = normName(obj.Name), count = 0, model = false }
+				idx[obj.Name] = e
+			end
+			e.count += 1
+			if obj:IsA("Model") then
+				e.model = true
+			end
+		end
+	end
+
+	nameIndex = idx
+	nameIndexTime = os.clock()
+	indexing = false
+
+	if nameBox:IsFocused() then
+		updateSuggestions()
+	end
+end
+
+nameBox:GetPropertyChangedSignal("Text"):Connect(function()
+	if os.clock() < suppressUntil then return end
+	if os.clock() - nameIndexTime > 3 then
+		task.spawn(rebuildNameIndex)
+	end
+	updateSuggestions()
+end)
+
+nameBox.Focused:Connect(function()
+	if os.clock() - nameIndexTime > 3 then
+		task.spawn(rebuildNameIndex)
+	end
+	updateSuggestions()
+end)
+
+nameBox.FocusLost:Connect(function()
+	task.delay(0.25, function()
+		if not nameBox:IsFocused() then
+			hideSuggestions()
+		end
+	end)
 end)
 
 ---------------------------------------------------------------------
@@ -850,7 +1923,7 @@ setupKind(exitKind)
 setupKind(buttonKind)
 
 UserInputService.InputBegan:Connect(function(input, gameProcessed)
-	if gameProcessed then return end
+	if gameProcessed then return end -- ignores keys typed in chat / text boxes
 	if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
 
 	local key = input.KeyCode
@@ -866,6 +1939,14 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		buttonKind.doMove()
 	elseif key == KEYS.buttonPath then
 		buttonKind.doPath()
+	elseif key == KEYS.noclip then
+		setNoclip(not noclipOn)
+	elseif key == KEYS.autoBoss then
+		setAutoBoss(not autoBossOn)
+	elseif key == KEYS.radar then
+		setRadar(not radarOn)
+	elseif key == KEYS.clearEsp then
+		clearCustomESP()
 	elseif key == KEYS.togglePanel then
 		panel.Visible = not panel.Visible
 	end
